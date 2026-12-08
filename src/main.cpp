@@ -6,16 +6,25 @@
 #include <Geode/ui/ScrollLayer.hpp>
 #include <Geode/utils/web.hpp>
 #include <Geode/utils/async.hpp>
+#include <Geode/utils/file.hpp>
+#include <Geode/loader/SettingV3.hpp>
 
 #include <algorithm>
 #include <cctype>
 #include <ctime>
 #include <random>
+#include <unordered_map>
 
 using namespace geode::prelude;
 
 // ---------- data ----------
-struct Entry { int id = 0; int pos = 0; int status = 0; std::string name; std::string note; std::string date; };
+// a practice or start position copy; local (editor) copies have id 0 and are found by name
+struct LevelCopy { int id = 0; int rev = 0; int base = 0; int count = 0; std::string name; };
+struct Entry {
+    int id = 0; int pos = 0; int status = 0;
+    std::string name; std::string note; std::string date;
+    std::vector<LevelCopy> copies = {};
+};
 struct List { std::string name; std::vector<Entry> levels; };
 
 static std::vector<List> g_lists;
@@ -30,7 +39,9 @@ static constexpr int TAB_SETTINGS = 4;
 static constexpr int TAB_STATS = 5;
 static constexpr int TAB_RENAME = 6;
 static constexpr int TAB_LEVEL = 7;
+static constexpr int TAB_COPIES = 8;
 static constexpr int PER_PAGE = 50;
+static constexpr size_t MAX_COPIES = 5;
 
 static matjson::Value toJson(Entry const& e) {
     auto v = matjson::Value::object();
@@ -40,6 +51,17 @@ static matjson::Value toJson(Entry const& e) {
     v["name"] = e.name;
     v["note"] = e.note;
     v["date"] = e.date;
+    auto copies = matjson::Value::array();
+    for (auto const& c : e.copies) {
+        auto item = matjson::Value::object();
+        item["id"] = c.id;
+        item["rev"] = c.rev;
+        item["base"] = c.base;
+        item["count"] = c.count;
+        item["name"] = c.name;
+        copies.push(item);
+    }
+    v["copies"] = copies;
     return v;
 }
 
@@ -51,10 +73,19 @@ static Entry fromJson(matjson::Value const& v) {
     e.name = v["name"].asString().unwrapOr("?");
     e.note = v["note"].asString().unwrapOr("");
     e.date = v["date"].asString().unwrapOr("");
+    for (auto const& item : v["copies"]) {
+        LevelCopy c;
+        c.id = static_cast<int>(item["id"].asInt().unwrapOr(0));
+        c.rev = static_cast<int>(item["rev"].asInt().unwrapOr(0));
+        c.base = static_cast<int>(item["base"].asInt().unwrapOr(0));
+        c.count = static_cast<int>(item["count"].asInt().unwrapOr(0));
+        c.name = item["name"].asString().unwrapOr("?");
+        e.copies.push_back(c);
+    }
     return e;
 }
 
-static void save() {
+static matjson::Value listsJson() {
     auto lists = matjson::Value::array();
     for (auto const& l : g_lists) {
         auto levels = matjson::Value::array();
@@ -64,7 +95,22 @@ static void save() {
         v["levels"] = levels;
         lists.push(v);
     }
-    Mod::get()->setSavedValue("lists", lists);
+    return lists;
+}
+
+static std::vector<List> parseLists(matjson::Value const& lists) {
+    std::vector<List> out;
+    for (auto const& v : lists) {
+        List l;
+        l.name = v["name"].asString().unwrapOr("List");
+        for (auto const& e : v["levels"]) l.levels.push_back(fromJson(e));
+        out.push_back(l);
+    }
+    return out;
+}
+
+static void save() {
+    Mod::get()->setSavedValue("lists", listsJson());
     Mod::get()->setSavedValue<int64_t>("current", g_current);
     Mod::get()->setSavedValue<bool>("hard-first", g_hardFirst);
 }
@@ -78,13 +124,7 @@ static void saveCatalog() {
 static void load() {
     if (g_loaded) return;
     g_loaded = true;
-    auto lists = Mod::get()->getSavedValue<matjson::Value>("lists", matjson::Value::array());
-    for (auto const& v : lists) {
-        List l;
-        l.name = v["name"].asString().unwrapOr("List");
-        for (auto const& e : v["levels"]) l.levels.push_back(fromJson(e));
-        g_lists.push_back(l);
-    }
+    g_lists = parseLists(Mod::get()->getSavedValue<matjson::Value>("lists", matjson::Value::array()));
     auto rows = Mod::get()->getSavedValue<matjson::Value>("catalog", matjson::Value::array());
     for (auto const& e : rows) g_catalog.push_back(fromJson(e));
 
@@ -126,6 +166,51 @@ static Progress progressOf(int id) {
         p.attempts = level->m_attempts.value();
     }
     return p;
+}
+
+static bool isCopy(LevelCopy const& c, GJGameLevel* level) {
+    if (c.id > 0) return level->m_levelID.value() == c.id;
+    return level->m_levelID.value() == 0
+        && std::string(level->m_levelName) == c.name && level->m_levelRev == c.rev;
+}
+
+static int copyAttempts(LevelCopy const& c) {
+    GJGameLevel* found = nullptr;
+    if (c.id > 0) {
+        found = GameLevelManager::get()->getSavedLevel(c.id);
+    } else {
+        for (auto level : CCArrayExt<GJGameLevel*>(LocalLevelManager::get()->m_localLevels)) {
+            if (isCopy(c, level)) { found = level; break; }
+        }
+    }
+    int game = found ? found->m_attempts.value() : 0;
+    // the mod counts too, in case the game skips start position attempts
+    return std::max(game, c.base + c.count);
+}
+
+static int totalAttempts(Entry const& e) {
+    int total = progressOf(e.id).attempts;
+    for (auto const& c : e.copies) total += copyAttempts(c);
+    return total;
+}
+
+static void countAttempt(GJGameLevel* level) {
+    load();
+    bool changed = false;
+    for (auto& list : g_lists) {
+        for (auto& e : list.levels) {
+            for (auto& c : e.copies) {
+                if (!isCopy(c, level)) continue;
+                c.count++;
+                changed = true;
+            }
+        }
+    }
+    if (changed) save();
+}
+
+static std::filesystem::path backupPath() {
+    return dirs::getGameDir() / "demon-journal-backup.json";
 }
 
 static std::string today() {
@@ -199,6 +284,8 @@ protected:
     int m_listTab = 0;
     int m_selected = 0;
     std::string m_newName;
+    std::string m_copyId;
+    int m_moveTo = 0;
     async::TaskHolder<web::WebResponse> m_request;
 
     // the window fills the whole screen
@@ -330,7 +417,16 @@ protected:
         text("Animations", mid - 130.f, H - 190.f);
         step(g_look.anim ? "ON" : "OFF", mid + 55.f, H - 190.f, [] { g_look.anim = !g_look.anim; });
 
-        step("RESET", mid, 40.f, [] { g_look = Look{}; });
+        button(menu, "BACKUP", mid - 65.f, H - 235.f, .6f, "GJ_button_01.png", [] {
+            auto result = file::writeString(backupPath(), listsJson().dump());
+            Notification::create(
+                result.isOk() ? "Saved to the game folder" : "Could not save",
+                result.isOk() ? NotificationIcon::Success : NotificationIcon::Error
+            )->show();
+        });
+        button(menu, "RESTORE", mid + 65.f, H - 235.f, .6f, "GJ_button_06.png", [this] { this->restore(); });
+
+        step("RESET LOOK", mid, 40.f, [] { g_look = Look{}; });
     }
 
     void centered(std::string const& value, float y, float scale, char const* font = "bigFont.fnt") {
@@ -371,13 +467,133 @@ protected:
         });
     }
 
+    void restore() {
+        createQuickPopup("Restore", "Replace all lists with the backup?", "No", "Yes",
+            [self = Ref(this)](auto, bool yes) {
+                if (!yes) return;
+                auto data = file::readJson(backupPath());
+                auto lists = data.isOk() ? parseLists(data.unwrap()) : std::vector<List>{};
+                if (lists.empty()) {
+                    Notification::create("No backup found", NotificationIcon::Error)->show();
+                    return;
+                }
+                g_lists = std::move(lists);
+                g_current = 0;
+                save();
+                self->later();
+                Notification::create("Lists restored", NotificationIcon::Success)->show();
+            });
+    }
+
+    bool addCopy(int entryId, LevelCopy const& copy) {
+        auto entry = findEntry(entryId);
+        if (!entry) return false;
+        for (auto const& c : entry->copies) {
+            bool same = copy.id > 0 ? c.id == copy.id : (c.id == 0 && c.name == copy.name && c.rev == copy.rev);
+            if (same) {
+                Notification::create("Already added", NotificationIcon::Info)->show();
+                return false;
+            }
+        }
+        if (entry->copies.size() >= MAX_COPIES) {
+            Notification::create("Too many copies", NotificationIcon::Info)->show();
+            return false;
+        }
+        entry->copies.push_back(copy);
+        save();
+        this->later();
+        return true;
+    }
+
+    void copies(CCMenu* menu) {
+        auto entry = findEntry(m_selected);
+        if (!entry) {
+            this->open(m_listTab);
+            return;
+        }
+        int id = entry->id;
+        centered("Copies of " + entry->name, H - 55.f, .6f, "goldFont.fnt");
+
+        float y = H - 85.f;
+        for (size_t i = 0; i < entry->copies.size(); i++) {
+            auto const& c = entry->copies[i];
+            auto text = fmt::format("{}{} - {} att", c.name, c.id ? "" : " (local)", copyAttempts(c));
+            this->label(m_content, text, 40.f, y, .45f, W - 120.f);
+            button(menu, "X", W - 45.f, y, .45f, "GJ_button_06.png", [this, id, i] {
+                auto e = findEntry(id);
+                if (!e || i >= e->copies.size()) return;
+                e->copies.erase(e->copies.begin() + i);
+                save();
+                this->later();
+            });
+            y -= 25.f;
+        }
+        if (entry->copies.empty()) centered("No copies yet", H - 110.f, .45f);
+
+        m_copyId.clear();
+        auto input = TextInput::create(170.f, "Copy ID");
+        input->setCommonFilter(CommonFilter::Uint);
+        input->setMaxCharCount(10);
+        input->setCallback([this](std::string const& text) { m_copyId = text; });
+        input->setPosition({W / 2 - 50.f, 85.f});
+        m_content->addChild(input);
+        button(menu, "ADD ID", W / 2 + 90.f, 85.f, .55f, "GJ_button_01.png", [this, id] {
+            int copyId = numFromString<int>(m_copyId).unwrapOr(0);
+            if (copyId <= 0 || copyId == id) return;
+            LevelCopy c;
+            c.id = copyId;
+            c.name = fmt::format("ID {}", copyId);
+            if (auto level = GameLevelManager::get()->getSavedLevel(copyId)) {
+                c.name = std::string(level->m_levelName);
+                c.base = level->m_attempts.value();
+            }
+            this->addCopy(id, c);
+        });
+
+        // opened from the pause menu of the copy itself
+        auto play = PlayLayer::get();
+        if (play && play->m_level && play->m_level->m_levelID.value() != id) {
+            button(menu, "ADD CURRENT LEVEL", W / 2, 45.f, .55f, "GJ_button_02.png", [this, id] {
+                auto layer = PlayLayer::get();
+                if (!layer || !layer->m_level) return;
+                auto level = layer->m_level;
+                LevelCopy c;
+                c.id = level->m_levelID.value();
+                c.rev = level->m_levelRev;
+                c.base = level->m_attempts.value();
+                c.name = std::string(level->m_levelName);
+                this->addCopy(id, c);
+            });
+        } else {
+            centered("Local copy: open this screen from its pause menu", 45.f, .35f);
+        }
+    }
+
+    void moveLevel(int id) {
+        if (m_moveTo == g_current || m_moveTo >= static_cast<int>(g_lists.size())) return;
+        auto entry = findEntry(id);
+        if (!entry) return;
+        auto& target = g_lists[m_moveTo].levels;
+        for (auto const& e : target) {
+            if (e.id == id) {
+                Notification::create("Already in that list", NotificationIcon::Info)->show();
+                return;
+            }
+        }
+        target.push_back(*entry);
+        std::erase_if(g_lists[g_current].levels, [id](Entry const& x) { return x.id == id; });
+        save();
+        Notification::create("Moved", NotificationIcon::Success)->show();
+        this->open(m_listTab);
+    }
+
     void stats() {
         int counts[3] = {0, 0, 0};
         int attempts = 0;
         Entry const* hardest = nullptr;
         for (auto const& e : g_lists[g_current].levels) {
             counts[e.status]++;
-            attempts += progressOf(e.id).attempts;
+            attempts += totalAttempts(e);
             if (e.status == 2 && e.pos && (!hardest || e.pos < hardest->pos)) hardest = &e;
         }
         centered(g_lists[g_current].name, H - 65.f, .7f, "goldFont.fnt");
@@ -422,8 +638,9 @@ protected:
 
         centered(entry->pos ? fmt::format("#{} {}", entry->pos, name) : name, H - 62.f, .8f, "goldFont.fnt");
         centered(fmt::format("ID {}   {}", id, STATUS[entry->status]), H - 90.f, .45f);
-        centered(progress.known
-            ? fmt::format("Best: {}%   Attempts: {}", progress.percent, progress.attempts)
+        int attempts = totalAttempts(*entry);
+        centered(progress.known || attempts
+            ? fmt::format("Best: {}%   Attempts: {}", progress.percent, attempts)
             : std::string("No progress yet"), H - 118.f, .5f);
         if (!entry->date.empty()) centered("Completed: " + entry->date, H - 143.f, .45f);
 
@@ -441,8 +658,26 @@ protected:
         input->setPosition({W / 2, H - 200.f});
         m_content->addChild(input);
 
-        button(menu, "PLAY", W / 2 - 60.f, 45.f, .7f, "GJ_button_01.png", [this, id] { this->play(id); });
-        button(menu, "YOUTUBE", W / 2 + 60.f, 45.f, .7f, "GJ_button_06.png", [name] { openYouTube(name); });
+        int lists = static_cast<int>(g_lists.size());
+        if (lists > 1) {
+            if (m_moveTo >= lists || m_moveTo == g_current) m_moveTo = (g_current + 1) % lists;
+            auto step = [this, lists](int dir) {
+                do m_moveTo = (m_moveTo + dir + lists) % lists;
+                while (m_moveTo == g_current);
+                this->later();
+            };
+            button(menu, "<", W / 2 - 120.f, 82.f, .45f, "GJ_button_04.png", [step] { step(-1); });
+            auto target = CCLabelBMFont::create(g_lists[m_moveTo].name.c_str(), "goldFont.fnt");
+            target->limitLabelWidth(110.f, .5f, .1f);
+            target->setPosition({W / 2 - 45.f, 82.f});
+            m_content->addChild(target);
+            button(menu, ">", W / 2 + 30.f, 82.f, .45f, "GJ_button_04.png", [step] { step(1); });
+            button(menu, "MOVE", W / 2 + 100.f, 82.f, .5f, "GJ_button_02.png", [this, id] { this->moveLevel(id); });
+        }
+
+        button(menu, "PLAY", W / 2 - 115.f, 42.f, .65f, "GJ_button_01.png", [this, id] { this->play(id); });
+        button(menu, "YOUTUBE", W / 2, 42.f, .65f, "GJ_button_06.png", [name] { openYouTube(name); });
+        button(menu, "COPIES", W / 2 + 115.f, 42.f, .65f, "GJ_button_02.png", [this] { this->open(TAB_COPIES); });
     }
 
     void randomLevel() {
@@ -475,10 +710,11 @@ protected:
         m_search->setEnabled(!sub);
         if (sub) {
             button(menu, "BACK", W - 55.f, H - 22.f, .45f, "GJ_button_04.png",
-                [this] { this->open(m_listTab); });
+                [this] { this->open(m_tab == TAB_COPIES ? TAB_LEVEL : m_listTab); });
             if (m_tab == TAB_SETTINGS) this->settings(menu);
             else if (m_tab == TAB_STATS) this->stats();
             else if (m_tab == TAB_RENAME) this->rename(menu);
+            else if (m_tab == TAB_COPIES) this->copies(menu);
             else this->details(menu);
             return;
         }
@@ -578,7 +814,7 @@ protected:
         }
 
         // current level (opened from the pause menu)
-        if (auto play = PlayLayer::get(); play && play->m_level) {
+        if (auto play = PlayLayer::get(); play && play->m_level && play->m_level->m_levelID.value() > 0) {
             auto level = play->m_level;
             int id = level->m_levelID.value();
             std::string levelName = level->m_levelName;
@@ -628,9 +864,9 @@ protected:
         // date of completion, or the best percent and attempts from the game
         std::string info = e.date;
         if (info.empty()) {
-            auto progress = progressOf(e.id);
-            if (progress.known && progress.attempts > 0) {
-                info = fmt::format("{}% {}att", progress.percent, progress.attempts);
+            int attempts = totalAttempts(e);
+            if (attempts > 0) {
+                info = fmt::format("{}% {}att", progressOf(e.id).percent, attempts);
             }
         }
         if (!info.empty()) this->label(row, info, width - 305.f, height / 2, .35f, 76.f);
@@ -723,6 +959,14 @@ protected:
                 if (rows.empty()) return;
                 g_catalog = std::move(rows);
                 saveCatalog();
+                std::unordered_map<int, int> positions;
+                for (auto const& e : g_catalog) positions.try_emplace(e.id, e.pos);
+                for (auto& list : g_lists) {
+                    for (auto& e : list.levels) {
+                        if (auto it = positions.find(e.id); it != positions.end()) e.pos = it->second;
+                    }
+                }
+                save();
                 m_page = 0;
                 this->refresh(true);
                 Notification::create("List updated", NotificationIcon::Success)->show();
@@ -743,14 +987,29 @@ public:
 };
 
 // ---------- menu buttons ----------
+static void openJournal() {
+    auto scene = CCDirector::get()->getRunningScene();
+    if (!scene || scene->getChildByID("popup"_spr)) return;
+    auto popup = JournalPopup::create();
+    popup->setID("popup"_spr);
+    popup->m_noElasticity = true;
+    popup->show();
+    popup->applyLayout();
+}
+
 static CCMenuItemSpriteExtra* journalButton(float scale) {
     auto sprite = CircleButtonSprite::createWithSpriteFrameName("GJ_starsIcon_001.png", 1.f);
     sprite->setScale(scale);
-    return CCMenuItemExt::createSpriteExtra(sprite, [](CCMenuItemSpriteExtra*) {
-        auto popup = JournalPopup::create();
-        popup->m_noElasticity = true;
-        popup->show();
-        popup->applyLayout();
+    return CCMenuItemExt::createSpriteExtra(sprite, [](CCMenuItemSpriteExtra*) { openJournal(); });
+}
+
+// hotkey: works in the main menu and on the pause screen only
+$execute {
+    listenForKeybindSettingPresses("open-journal", [](Keybind const&, bool down, bool repeat, double) {
+        if (!down || repeat) return;
+        auto scene = CCDirector::get()->getRunningScene();
+        if (!scene) return;
+        if (scene->getChildByType<MenuLayer>(0) || scene->getChildByType<PauseLayer>(0)) openJournal();
     });
 }
 
@@ -768,6 +1027,11 @@ class $modify(JournalMenuLayer, MenuLayer) {
 };
 
 class $modify(JournalPlayLayer, PlayLayer) {
+    void resetLevel() {
+        PlayLayer::resetLevel();
+        if (!m_isPracticeMode && m_level) countAttempt(m_level);
+    }
+
     void levelComplete() {
         // practice mode and start positions do not count
         bool counts = !m_isPracticeMode && !m_isTestMode;
