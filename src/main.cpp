@@ -112,7 +112,7 @@ static Theme const THEMES[] = {
 };
 static constexpr int THEME_COUNT = 6;
 
-struct Look { int opacity = 65; int theme = 0; int scale = 100; int x = 0; int y = 0; bool anim = true; };
+struct Look { int opacity = 65; int theme = 0; bool anim = true; };
 static Look g_look;
 
 static int savedInt(char const* key, int fallback, int low, int high) {
@@ -123,18 +123,12 @@ static int savedInt(char const* key, int fallback, int low, int high) {
 static void loadLook() {
     g_look.opacity = savedInt("ui-opacity", 65, 20, 100);
     g_look.theme = savedInt("ui-theme", 0, 0, THEME_COUNT - 1);
-    g_look.scale = savedInt("ui-scale", 100, 70, 110);
-    g_look.x = savedInt("ui-x", 0, -120, 120);
-    g_look.y = savedInt("ui-y", 0, -60, 60);
     g_look.anim = Mod::get()->getSavedValue<bool>("ui-anim", true);
 }
 
 static void saveLook() {
     Mod::get()->setSavedValue<int64_t>("ui-opacity", g_look.opacity);
     Mod::get()->setSavedValue<int64_t>("ui-theme", g_look.theme);
-    Mod::get()->setSavedValue<int64_t>("ui-scale", g_look.scale);
-    Mod::get()->setSavedValue<int64_t>("ui-x", g_look.x);
-    Mod::get()->setSavedValue<int64_t>("ui-y", g_look.y);
     Mod::get()->setSavedValue<bool>("ui-anim", g_look.anim);
 }
 
@@ -149,8 +143,9 @@ protected:
     std::string m_query;
     async::TaskHolder<web::WebResponse> m_request;
 
-    static constexpr float W = 440.f;
-    static constexpr float H = 290.f;
+    // the window fills the whole screen
+    float W = 0.f;
+    float H = 0.f;
 
     CCMenuItemSpriteExtra* button(
         CCMenu* menu, char const* text, float x, float y, float scale,
@@ -187,7 +182,12 @@ protected:
     }
 
     bool init() override {
+        auto win = CCDirector::get()->getWinSize();
+        W = win.width;
+        H = win.height;
         if (!Popup::init(W, H, "square02b_001.png")) return false;
+        // keep the close button inside the screen
+        m_closeBtn->updateAnchoredPosition(Anchor::TopLeft, {22.f, -22.f});
         load();
         loadLook();
         this->setTitle("Demon Journal");
@@ -198,7 +198,7 @@ protected:
 
         // rebuilt separately so the keyboard focus survives typing
         m_search = TextInput::create(130.f, "Search");
-        m_search->setPosition({W - 85.f, H - 62.f});
+        m_search->setPosition({W - 85.f, H - 58.f});
         m_search->setScale(.8f);
         m_search->setCallback([this](std::string const& text) {
             m_query = string::toLower(text);
@@ -228,13 +228,10 @@ protected:
     }
 
 public:
-    // transparency, colour, size and position of the window
+    // transparency and colour of the window
     void applyLayout() {
         m_bgSprite->setColor(THEMES[g_look.theme].color);
         m_bgSprite->setOpacity(static_cast<GLubyte>(g_look.opacity * 255 / 100));
-        auto win = CCDirector::get()->getWinSize();
-        m_mainLayer->setScale(g_look.scale / 100.f);
-        m_mainLayer->setPosition({win.width / 2 + g_look.x, win.height / 2 + g_look.y});
         this->stopAllActions();
         this->setOpacity(40);
     }
@@ -242,9 +239,6 @@ public:
 protected:
     void change() {
         g_look.opacity = std::clamp(g_look.opacity, 20, 100);
-        g_look.scale = std::clamp(g_look.scale, 70, 110);
-        g_look.x = std::clamp(g_look.x, -120, 120);
-        g_look.y = std::clamp(g_look.y, -60, 60);
         g_look.theme = (g_look.theme + THEME_COUNT) % THEME_COUNT;
         saveLook();
         this->applyLayout();
@@ -263,31 +257,22 @@ protected:
                 [this, action = std::move(action)]() mutable { action(); this->change(); });
         };
 
-        text("Opacity", 80.f, 222.f);
-        step("-", 200.f, 222.f, [] { g_look.opacity -= 10; });
-        text(fmt::format("{}%", g_look.opacity), 275.f, 222.f);
-        step("+", 350.f, 222.f, [] { g_look.opacity += 10; });
+        float const mid = W / 2;
 
-        text("Color", 80.f, 184.f);
-        step("<", 200.f, 184.f, [] { g_look.theme--; });
-        text(THEMES[g_look.theme].name, 275.f, 184.f);
-        step(">", 350.f, 184.f, [] { g_look.theme++; });
+        text("Opacity", mid - 130.f, H - 100.f);
+        step("-", mid - 20.f, H - 100.f, [] { g_look.opacity -= 10; });
+        text(fmt::format("{}%", g_look.opacity), mid + 55.f, H - 100.f);
+        step("+", mid + 130.f, H - 100.f, [] { g_look.opacity += 10; });
 
-        text("Size", 80.f, 146.f);
-        step("-", 200.f, 146.f, [] { g_look.scale -= 5; });
-        text(fmt::format("{}%", g_look.scale), 275.f, 146.f);
-        step("+", 350.f, 146.f, [] { g_look.scale += 5; });
+        text("Color", mid - 130.f, H - 145.f);
+        step("<", mid - 20.f, H - 145.f, [] { g_look.theme--; });
+        text(THEMES[g_look.theme].name, mid + 55.f, H - 145.f);
+        step(">", mid + 130.f, H - 145.f, [] { g_look.theme++; });
 
-        text("Move", 80.f, 108.f);
-        step("LEFT", 175.f, 108.f, [] { g_look.x -= 15; });
-        step("RIGHT", 240.f, 108.f, [] { g_look.x += 15; });
-        step("UP", 305.f, 108.f, [] { g_look.y += 15; });
-        step("DOWN", 365.f, 108.f, [] { g_look.y -= 15; });
+        text("Animations", mid - 130.f, H - 190.f);
+        step(g_look.anim ? "ON" : "OFF", mid + 55.f, H - 190.f, [] { g_look.anim = !g_look.anim; });
 
-        text("Animations", 80.f, 70.f);
-        step(g_look.anim ? "ON" : "OFF", 275.f, 70.f, [] { g_look.anim = !g_look.anim; });
-
-        step("RESET", W / 2, 28.f, [] { g_look = Look{}; });
+        step("RESET", mid, 40.f, [] { g_look = Look{}; });
     }
 
     // redraw on the next frame: never delete a button inside its own callback
@@ -304,7 +289,7 @@ protected:
         bool inSettings = m_tab == TAB_SETTINGS;
         m_search->setVisible(!inSettings);
         m_search->setEnabled(!inSettings);
-        button(menu, inSettings ? "BACK" : "SETTINGS", W - 52.f, H - 22.f, .42f, "GJ_button_04.png",
+        button(menu, inSettings ? "BACK" : "SETTINGS", W - 55.f, H - 22.f, .45f, "GJ_button_04.png",
             [this, inSettings] { m_tab = inSettings ? 0 : TAB_SETTINGS; m_page = 0; this->later(true); });
         if (inSettings) {
             this->settings(menu);
@@ -314,7 +299,7 @@ protected:
         // tabs
         char const* tabs[] = {"WANT", "PLAYING", "DONE", "FULL LIST"};
         for (int i = 0; i < 4; i++) {
-            button(menu, tabs[i], 46.f + i * 71.f, H - 62.f, .48f,
+            button(menu, tabs[i], 55.f + i * 75.f, H - 58.f, .5f,
                 i == m_tab ? "GJ_button_02.png" : "GJ_button_04.png",
                 [this, i] { m_tab = i; m_page = 0; this->later(true); });
         }
@@ -324,14 +309,14 @@ protected:
         m_page = std::clamp(m_page, 0, pages - 1);
 
         // list area
-        float const listW = W - 30.f;
-        float const listH = 150.f;
+        float const listW = W - 40.f;
+        float const listH = H - 140.f;
         float const rowH = 30.f;
         int first = m_page * PER_PAGE;
         int count = std::min(PER_PAGE, static_cast<int>(rows.size()) - first);
 
         auto scroll = ScrollLayer::create({listW, listH});
-        scroll->setPosition({15.f, 62.f});
+        scroll->setPosition({20.f, 62.f});
         float total = std::max(listH, count * rowH);
         scroll->m_contentLayer->setContentSize({listW, total});
 
@@ -356,7 +341,7 @@ protected:
             auto empty = CCLabelBMFont::create(
                 m_tab == TAB_ALL ? "Press LOAD to get the list" : "Nothing here yet", "bigFont.fnt");
             empty->setScale(.45f);
-            empty->setPosition({W / 2, 135.f});
+            empty->setPosition({W / 2, 62.f + listH / 2});
             m_content->addChild(empty);
         }
 
@@ -378,12 +363,12 @@ protected:
         }
 
         // list switcher
-        button(menu, "<", 125.f + (m_tab == TAB_ALL ? 80.f : 0.f), 15.f, .45f, "GJ_button_04.png", [this] { this->switchList(-1); });
+        button(menu, "<", W / 2 - 70.f, 18.f, .45f, "GJ_button_04.png", [this] { this->switchList(-1); });
         auto name = CCLabelBMFont::create(g_lists[g_current].name.c_str(), "goldFont.fnt");
         name->limitLabelWidth(110.f, .55f, .1f);
-        name->setPosition({195.f + (m_tab == TAB_ALL ? 80.f : 0.f), 15.f});
+        name->setPosition({W / 2, 18.f});
         m_content->addChild(name);
-        button(menu, ">", 265.f + (m_tab == TAB_ALL ? 80.f : 0.f), 15.f, .45f, "GJ_button_04.png", [this] { this->switchList(1); });
+        button(menu, ">", W / 2 + 70.f, 18.f, .45f, "GJ_button_04.png", [this] { this->switchList(1); });
 
         if (m_tab != TAB_ALL) {
             button(menu, "NEW LIST", W - 55.f, 15.f, .45f, "GJ_button_01.png", [this] {
@@ -404,7 +389,7 @@ protected:
             std::string levelName = level->m_levelName;
             auto have = findEntry(id);
             auto text = have ? fmt::format("IN LIST: {}", STATUS[have->status]) : std::string("+ THIS LEVEL");
-            button(menu, text.c_str(), m_tab == TAB_ALL ? W / 2 : 165.f, 40.f, .45f, "GJ_button_02.png",
+            button(menu, text.c_str(), W / 2, 44.f, .45f, "GJ_button_02.png",
                 [this, id, levelName] {
                     if (findEntry(id)) return;
                     int pos = 0;
