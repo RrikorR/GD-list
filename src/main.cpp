@@ -547,8 +547,8 @@ protected:
 
     // go to the level page in the game
     void play(int id) {
-        if (PlayLayer::get()) {
-            Notification::create("Exit the level first", NotificationIcon::Info)->show();
+        if (PlayLayer::get() || LevelEditorLayer::get()) {
+            Notification::create("Exit the level or editor first", NotificationIcon::Info)->show();
             return;
         }
         Loader::get()->queueInMainThread([self = Ref(this), id] {
@@ -1126,13 +1126,19 @@ static CCMenuItemSpriteExtra* journalButton(float scale) {
     return CCMenuItemExt::createSpriteExtra(sprite, [](CCMenuItemSpriteExtra*) { openJournal(); });
 }
 
-// hotkey: works in the main menu and on the pause screen only
+// hotkey: works on every screen; a running level is paused first
 $execute {
     listenForKeybindSettingPresses("open-journal", [](Keybind const&, bool down, bool repeat, double) {
         if (!down || repeat) return;
         auto scene = CCDirector::get()->getRunningScene();
-        if (!scene) return;
-        if (scene->getChildByType<MenuLayer>(0) || scene->getChildByType<PauseLayer>(0)) openJournal();
+        // not during a screen change or while the game is starting
+        if (!scene || typeinfo_cast<CCTransitionScene*>(scene) || scene->getChildByType<LoadingLayer>(0)) return;
+        if (scene->getChildByID("popup"_spr)) return;
+        auto play = PlayLayer::get();
+        if (play && !play->m_hasCompletedLevel && !scene->getChildByType<PauseLayer>(0)) {
+            play->pauseGame(false);
+        }
+        openJournal();
     });
 }
 
