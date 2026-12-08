@@ -23,6 +23,7 @@ static bool g_loaded = false;
 
 static constexpr char const* STATUS[] = {"WANT", "PLAYING", "DONE"};
 static constexpr int TAB_ALL = 3;
+static constexpr int TAB_SETTINGS = 4;
 static constexpr int PER_PAGE = 50;
 
 static matjson::Value toJson(Entry const& e) {
@@ -103,6 +104,40 @@ static Entry* findEntry(int id) {
     return nullptr;
 }
 
+// ---------- look ----------
+struct Theme { char const* name; ccColor3B color; };
+static Theme const THEMES[] = {
+    {"BLACK", {0, 0, 0}}, {"BLUE", {20, 45, 100}}, {"PURPLE", {60, 20, 90}},
+    {"GREEN", {10, 70, 50}}, {"RED", {90, 15, 30}}, {"ORANGE", {115, 60, 0}},
+};
+static constexpr int THEME_COUNT = 6;
+
+struct Look { int opacity = 65; int theme = 0; int scale = 100; int x = 0; int y = 0; bool anim = true; };
+static Look g_look;
+
+static int savedInt(char const* key, int fallback, int low, int high) {
+    auto value = static_cast<int>(Mod::get()->getSavedValue<int64_t>(key, fallback));
+    return std::clamp(value, low, high);
+}
+
+static void loadLook() {
+    g_look.opacity = savedInt("ui-opacity", 65, 20, 100);
+    g_look.theme = savedInt("ui-theme", 0, 0, THEME_COUNT - 1);
+    g_look.scale = savedInt("ui-scale", 100, 70, 110);
+    g_look.x = savedInt("ui-x", 0, -120, 120);
+    g_look.y = savedInt("ui-y", 0, -60, 60);
+    g_look.anim = Mod::get()->getSavedValue<bool>("ui-anim", true);
+}
+
+static void saveLook() {
+    Mod::get()->setSavedValue<int64_t>("ui-opacity", g_look.opacity);
+    Mod::get()->setSavedValue<int64_t>("ui-theme", g_look.theme);
+    Mod::get()->setSavedValue<int64_t>("ui-scale", g_look.scale);
+    Mod::get()->setSavedValue<int64_t>("ui-x", g_look.x);
+    Mod::get()->setSavedValue<int64_t>("ui-y", g_look.y);
+    Mod::get()->setSavedValue<bool>("ui-anim", g_look.anim);
+}
+
 // ---------- popup ----------
 class JournalPopup : public geode::Popup {
 protected:
@@ -152,8 +187,9 @@ protected:
     }
 
     bool init() override {
-        if (!Popup::init(W, H, "GJ_square05.png")) return false;
+        if (!Popup::init(W, H, "square02b_001.png")) return false;
         load();
+        loadLook();
         this->setTitle("Demon Journal");
 
         m_content = CCNode::create();
@@ -191,6 +227,69 @@ protected:
         return out;
     }
 
+public:
+    // transparency, colour, size and position of the window
+    void applyLayout() {
+        m_bgSprite->setColor(THEMES[g_look.theme].color);
+        m_bgSprite->setOpacity(static_cast<GLubyte>(g_look.opacity * 255 / 100));
+        auto win = CCDirector::get()->getWinSize();
+        m_mainLayer->setScale(g_look.scale / 100.f);
+        m_mainLayer->setPosition({win.width / 2 + g_look.x, win.height / 2 + g_look.y});
+        this->stopAllActions();
+        this->setOpacity(40);
+    }
+
+protected:
+    void change() {
+        g_look.opacity = std::clamp(g_look.opacity, 20, 100);
+        g_look.scale = std::clamp(g_look.scale, 70, 110);
+        g_look.x = std::clamp(g_look.x, -120, 120);
+        g_look.y = std::clamp(g_look.y, -60, 60);
+        g_look.theme = (g_look.theme + THEME_COUNT) % THEME_COUNT;
+        saveLook();
+        this->applyLayout();
+        this->later();
+    }
+
+    void settings(CCMenu* menu) {
+        auto text = [this](std::string const& value, float x, float y) {
+            auto l = CCLabelBMFont::create(value.c_str(), "bigFont.fnt");
+            l->limitLabelWidth(110.f, .45f, .1f);
+            l->setPosition({x, y});
+            m_content->addChild(l);
+        };
+        auto step = [this, menu](char const* caption, float x, float y, geode::Function<void()> action) {
+            button(menu, caption, x, y, .55f, "GJ_button_04.png",
+                [this, action = std::move(action)]() mutable { action(); this->change(); });
+        };
+
+        text("Opacity", 80.f, 222.f);
+        step("-", 200.f, 222.f, [] { g_look.opacity -= 10; });
+        text(fmt::format("{}%", g_look.opacity), 275.f, 222.f);
+        step("+", 350.f, 222.f, [] { g_look.opacity += 10; });
+
+        text("Color", 80.f, 184.f);
+        step("<", 200.f, 184.f, [] { g_look.theme--; });
+        text(THEMES[g_look.theme].name, 275.f, 184.f);
+        step(">", 350.f, 184.f, [] { g_look.theme++; });
+
+        text("Size", 80.f, 146.f);
+        step("-", 200.f, 146.f, [] { g_look.scale -= 5; });
+        text(fmt::format("{}%", g_look.scale), 275.f, 146.f);
+        step("+", 350.f, 146.f, [] { g_look.scale += 5; });
+
+        text("Move", 80.f, 108.f);
+        step("LEFT", 175.f, 108.f, [] { g_look.x -= 15; });
+        step("RIGHT", 240.f, 108.f, [] { g_look.x += 15; });
+        step("UP", 305.f, 108.f, [] { g_look.y += 15; });
+        step("DOWN", 365.f, 108.f, [] { g_look.y -= 15; });
+
+        text("Animations", 80.f, 70.f);
+        step(g_look.anim ? "ON" : "OFF", 275.f, 70.f, [] { g_look.anim = !g_look.anim; });
+
+        step("RESET", W / 2, 28.f, [] { g_look = Look{}; });
+    }
+
     // redraw on the next frame: never delete a button inside its own callback
     void later(bool animate = false) {
         Loader::get()->queueInMainThread([self = Ref(this), animate] {
@@ -201,6 +300,16 @@ protected:
     void refresh(bool animate) {
         m_content->removeAllChildren();
         auto menu = menuOn(m_content);
+
+        bool inSettings = m_tab == TAB_SETTINGS;
+        m_search->setVisible(!inSettings);
+        m_search->setEnabled(!inSettings);
+        button(menu, inSettings ? "BACK" : "SETTINGS", W - 52.f, H - 22.f, .42f, "GJ_button_04.png",
+            [this, inSettings] { m_tab = inSettings ? 0 : TAB_SETTINGS; m_page = 0; this->later(true); });
+        if (inSettings) {
+            this->settings(menu);
+            return;
+        }
 
         // tabs
         char const* tabs[] = {"WANT", "PLAYING", "DONE", "FULL LIST"};
@@ -231,7 +340,7 @@ protected:
             float y = total - (i + 1) * rowH;
             row->setPosition({0.f, y});
             scroll->m_contentLayer->addChild(row);
-            if (animate && i < 8) {
+            if (animate && g_look.anim && i < 8) {
                 row->setPositionX(-listW);
                 row->runAction(CCSequence::create(
                     CCDelayTime::create(i * .04f),
@@ -318,8 +427,9 @@ protected:
         auto r = static_cast<GLubyte>(60 + seed * 37 % 140);
         auto g = static_cast<GLubyte>(40 + seed * 91 % 120);
         auto b = static_cast<GLubyte>(80 + seed * 53 % 150);
-        auto bg = CCLayerColor::create({r, g, b, 170}, width, height);
-        bg->runAction(CCRepeatForever::create(CCSequence::create(
+        auto alpha = static_cast<GLubyte>(60 + g_look.opacity * 11 / 10);
+        auto bg = CCLayerColor::create({r, g, b, alpha}, width, height);
+        if (g_look.anim) bg->runAction(CCRepeatForever::create(CCSequence::create(
             CCTintTo::create(1.6f, b, r, g), CCTintTo::create(1.6f, r, g, b), nullptr
         )));
         row->addChild(bg);
@@ -328,7 +438,7 @@ protected:
         if (saw) {
             saw->setScale(.7f);
             saw->setPosition({14.f, height / 2});
-            saw->runAction(CCRepeatForever::create(CCRotateBy::create(4.f, 360.f)));
+            if (g_look.anim) saw->runAction(CCRepeatForever::create(CCRotateBy::create(4.f, 360.f)));
             row->addChild(saw);
         }
 
@@ -445,7 +555,10 @@ static CCMenuItemSpriteExtra* journalButton(float scale) {
     auto sprite = CircleButtonSprite::createWithSpriteFrameName("GJ_starsIcon_001.png", 1.f);
     sprite->setScale(scale);
     return CCMenuItemExt::createSpriteExtra(sprite, [](CCMenuItemSpriteExtra*) {
-        JournalPopup::create()->show();
+        auto popup = JournalPopup::create();
+        popup->m_noElasticity = true;
+        popup->show();
+        popup->applyLayout();
     });
 }
 
