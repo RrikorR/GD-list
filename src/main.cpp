@@ -487,6 +487,63 @@ static int hardestPosition() {
     return best;
 }
 
+// ---------- choose from a list ----------
+class ChoicePopup : public geode::Popup {
+protected:
+    geode::Function<void(int)> m_pick;
+
+    bool init(char const* title, std::vector<std::string> const& options, int current, geode::Function<void(int)> pick) {
+        if (!Popup::init(210.f, 240.f, "square02b_001.png")) return false;
+        m_pick = std::move(pick);
+        m_bgSprite->setColor({24, 24, 32});
+        this->setTitle(title, "bigFont.fnt", .5f);
+
+        float const width = 180.f;
+        float const height = 184.f;
+        float const rowH = 26.f;
+        auto scroll = ScrollLayer::create({width, height});
+        scroll->setPosition({15.f, 14.f});
+        float total = std::max(height, options.size() * rowH);
+        scroll->m_contentLayer->setContentSize({width, total});
+        auto menu = CCMenu::create();
+        menu->setPosition({0.f, 0.f});
+        scroll->m_contentLayer->addChild(menu);
+
+        for (int i = 0; i < static_cast<int>(options.size()); i++) {
+            auto box = flatBox(width - 4.f, rowH - 4.f, i == current ? ACCENT : CARD);
+            auto caption = CCLabelBMFont::create(options[i].c_str(), "bigFont.fnt");
+            caption->limitLabelWidth(width - 20.f, .4f, .1f);
+            caption->setPosition({(width - 4.f) / 2, (rowH - 4.f) / 2 + .5f});
+            box->addChild(caption, 1);
+            auto item = CCMenuItemExt::createSpriteExtra(box, [this, i](CCMenuItemSpriteExtra*) {
+                // close after the tap is over
+                queueInMainThread([self = Ref(this), i] {
+                    if (!self->getParent()) return;
+                    self->m_pick(i);
+                    self->onClose(nullptr);
+                });
+            });
+            item->setPosition({width / 2, total - (i + .5f) * rowH});
+            menu->addChild(item);
+        }
+        scroll->scrollToTop();
+        m_mainLayer->addChild(scroll);
+        return true;
+    }
+
+public:
+    static void open(char const* title, std::vector<std::string> const& options, int current, geode::Function<void(int)> pick) {
+        auto popup = new ChoicePopup();
+        if (!popup->init(title, options, current, std::move(pick))) {
+            delete popup;
+            return;
+        }
+        popup->autorelease();
+        popup->m_noElasticity = true;
+        popup->show();
+    }
+};
+
 // ---------- popup ----------
 class JournalPopup : public geode::Popup {
 protected:
@@ -616,6 +673,20 @@ protected:
         return false;
     }
 
+    void chooseTag(std::vector<std::string> tags, std::string& target, geode::Function<void()> done) {
+        std::sort(tags.begin(), tags.end());
+        tags.insert(tags.begin(), "Any");
+        int current = 0;
+        for (int i = 1; i < static_cast<int>(tags.size()); i++) {
+            if (tags[i] == target) current = i;
+        }
+        auto options = tags;
+        ChoicePopup::open("Tag", options, current, [&target, tags, done = std::move(done)](int i) mutable {
+            target = i ? tags[i] : std::string();
+            done();
+        });
+    }
+
     void filtersChanged() {
         m_page = 0;
         if (m_levelInfo.size() == 0) this->download();
@@ -623,9 +694,9 @@ protected:
     }
 
     void filterBar(CCMenu* menu) {
-        static char const* const FUN[] = {"FUN: ANY", "FUN: 40+", "FUN: 60+", "FUN: 80+"};
-        static char const* const RANKS[] = {"TOP: ALL", "TOP 1-150", "TOP 151-500", "TOP 501-1000", "TOP 1001+"};
-        auto tagText = "TAG: " + (m_filterTag.empty() ? std::string("ANY") : m_filterTag);
+        static std::vector<std::string> const FUN = {"Any", "40+", "60+", "80+"};
+        static std::vector<std::string> const RANKS = {"All", "1-150", "151-500", "501-1000", "1001+"};
+        auto tagText = "TAG: " + (m_filterTag.empty() ? std::string("Any") : m_filterTag);
         button(menu, tagText.c_str(), W * .2f, H - 56.f, .5f,
             m_filterTag.empty() ? "GJ_button_04.png" : "GJ_button_01.png", [this] {
                 std::vector<std::string> tags;
@@ -637,22 +708,24 @@ protected:
                         if (std::find(tags.begin(), tags.end(), tag) == tags.end()) tags.push_back(tag);
                     }
                 }
-                std::sort(tags.begin(), tags.end());
-                auto it = std::find(tags.begin(), tags.end(), m_filterTag);
-                if (m_filterTag.empty()) m_filterTag = tags.empty() ? "" : tags.front();
-                else if (it == tags.end() || it + 1 == tags.end()) m_filterTag.clear();
-                else m_filterTag = *(it + 1);
-                this->filtersChanged();
+                if (tags.empty()) return this->download();
+                this->chooseTag(tags, m_filterTag, [this] { this->filtersChanged(); });
             });
-        button(menu, FUN[m_filterFun], W * .5f, H - 56.f, .5f,
+        auto funText = "FUN: " + FUN[m_filterFun];
+        button(menu, funText.c_str(), W * .5f, H - 56.f, .5f,
             m_filterFun ? "GJ_button_01.png" : "GJ_button_04.png", [this] {
-                m_filterFun = (m_filterFun + 1) % 4;
-                this->filtersChanged();
+                ChoicePopup::open("Fun", FUN, m_filterFun, [this](int i) {
+                    m_filterFun = i;
+                    this->filtersChanged();
+                });
             });
-        button(menu, RANKS[m_filterRank], W * .8f, H - 56.f, .5f,
+        auto rankText = "TOP: " + RANKS[m_filterRank];
+        button(menu, rankText.c_str(), W * .8f, H - 56.f, .5f,
             m_filterRank ? "GJ_button_01.png" : "GJ_button_04.png", [this] {
-                m_filterRank = (m_filterRank + 1) % 5;
-                this->filtersChanged();
+                ChoicePopup::open("Place in the top", RANKS, m_filterRank, [this](int i) {
+                    m_filterRank = i;
+                    this->filtersChanged();
+                });
             });
     }
 
@@ -1134,17 +1207,13 @@ protected:
         m_content->addChild(scroll);
         if (!count) centered("Nothing in this range", 38.f + listH / 2, .45f);
 
-        // tap to go through the gameplay tags of this range
-        auto tagText = "TAG: " + (m_tag.empty() ? std::string("ANY") : m_tag);
-        button(menu, tagText.c_str(), 80.f, 18.f, .5f,
-            "GJ_button_04.png", [this, tags] {
-                auto it = std::find(tags.begin(), tags.end(), m_tag);
-                if (m_tag.empty()) m_tag = tags.empty() ? "" : tags.front();
-                else if (it == tags.end() || it + 1 == tags.end()) m_tag.clear();
-                else m_tag = *(it + 1);
+        auto tagText = "TAG: " + (m_tag.empty() ? std::string("Any") : m_tag);
+        button(menu, tagText.c_str(), 80.f, 18.f, .5f, "GJ_button_04.png", [this, tags] {
+            this->chooseTag(tags, m_tag, [this] {
                 m_offset = 0;
                 this->later(true);
             });
+        });
         centered(fmt::format("{} levels", count), 18.f, .3f);
         if (count > shown) {
             button(menu, "OTHERS", W - 60.f, 18.f, .55f, "GJ_button_02.png", [this] {
@@ -1915,9 +1984,17 @@ class $modify(JournalPauseLayer, PauseLayer) {
         lines.push_back(fmt::format("Best {}%   {} att", data.best, data.attempts));
         if (!data.note.empty()) lines.push_back(data.note);
 
-        auto card = infoCard(140.f, lines);
-        auto const size = CCDirector::get()->getWinSize();
-        card->setPosition({6.f, size.height - card->getContentSize().height - 6.f});
+        auto card = CCNode::create();
+        float y = 9.f;
+        for (auto it = lines.rbegin(); it != lines.rend(); ++it) {
+            auto l = CCLabelBMFont::create(it->c_str(), "bigFont.fnt");
+            l->limitLabelWidth(150.f, .28f, .1f);
+            l->setAnchorPoint({0.f, .5f});
+            l->setPosition({7.f, y});
+            l->setOpacity(120);
+            card->addChild(l);
+            y += 10.f;
+        }
         card->setID("pause-card"_spr);
         this->addChild(card, 20);
     }
