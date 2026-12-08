@@ -2,6 +2,8 @@
 #include <Geode/modify/MenuLayer.hpp>
 #include <Geode/modify/PauseLayer.hpp>
 #include <Geode/modify/PlayLayer.hpp>
+#include <Geode/modify/EndLevelLayer.hpp>
+#include <Geode/modify/MenuGameLayer.hpp>
 #include <Geode/ui/TextInput.hpp>
 #include <Geode/ui/ScrollLayer.hpp>
 #include <Geode/ui/LazySprite.hpp>
@@ -44,6 +46,7 @@ static constexpr int TAB_LEVEL = 7;
 static constexpr int TAB_COPIES = 8;
 static constexpr int TAB_CAREER = 9;
 static constexpr int TAB_NEXT = 10;
+static constexpr int TAB_CHANGES = 11;
 static constexpr int PER_PAGE = 50;
 static constexpr size_t MAX_COPIES = 5;
 
@@ -257,7 +260,10 @@ static Theme const THEMES[] = {
 };
 static constexpr int THEME_COUNT = 6;
 
-struct Look { int opacity = 95; int theme = 0; bool anim = true; bool pics = true; };
+struct Look {
+    int opacity = 95; int theme = 0; bool anim = true; bool pics = true;
+    bool pauseCard = true; bool winCard = true; bool darkMenu = true;
+};
 static Look g_look;
 
 static int savedInt(char const* key, int fallback, int low, int high) {
@@ -270,6 +276,9 @@ static void loadLook() {
     g_look.theme = savedInt("ui-theme", 0, 0, THEME_COUNT - 1);
     g_look.anim = Mod::get()->getSavedValue<bool>("ui-anim", true);
     g_look.pics = Mod::get()->getSavedValue<bool>("ui-pics", true);
+    g_look.pauseCard = Mod::get()->getSavedValue<bool>("ui-pause-card", true);
+    g_look.winCard = Mod::get()->getSavedValue<bool>("ui-win-card", true);
+    g_look.darkMenu = Mod::get()->getSavedValue<bool>("ui-dark-menu", true);
 }
 
 static void saveLook() {
@@ -277,6 +286,9 @@ static void saveLook() {
     Mod::get()->setSavedValue<int64_t>("ui-theme", g_look.theme);
     Mod::get()->setSavedValue<bool>("ui-anim", g_look.anim);
     Mod::get()->setSavedValue<bool>("ui-pics", g_look.pics);
+    Mod::get()->setSavedValue<bool>("ui-pause-card", g_look.pauseCard);
+    Mod::get()->setSavedValue<bool>("ui-win-card", g_look.winCard);
+    Mod::get()->setSavedValue<bool>("ui-dark-menu", g_look.darkMenu);
 }
 
 // ---------- pictures and effects ----------
@@ -495,6 +507,10 @@ protected:
     int m_range = 1;
     int m_offset = 0;
     bool m_infoAsked = false;
+    std::string m_filterTag;
+    int m_filterFun = 0;
+    int m_filterRank = 0;
+    bool m_changesAsked = false;
     bool m_profileAsked = false;
     async::TaskHolder<web::WebResponse> m_profileRequest;
     int m_moveTo = 0;
@@ -584,11 +600,68 @@ protected:
         return true;
     }
 
+    bool passesFilters(Entry const& e) {
+        static constexpr int RANKS[][2] = {{0, 0}, {1, 150}, {151, 500}, {501, 1000}, {1001, 1000000}};
+        if (m_filterRank && (e.pos < RANKS[m_filterRank][0] || e.pos > RANKS[m_filterRank][1])) return false;
+        if (!m_filterFun && m_filterTag.empty()) return true;
+        auto key = std::to_string(e.id);
+        if (!m_levelInfo.contains(key)) return false;
+        auto const& info = m_levelInfo[key];
+        static constexpr int FUN[] = {0, 40, 60, 80};
+        if (m_filterFun && static_cast<int>(info["enjoy"].asInt().unwrapOr(-1)) < FUN[m_filterFun]) return false;
+        if (m_filterTag.empty()) return true;
+        for (auto const& tag : info["tags"]) {
+            if (tag.asString().unwrapOr("") == m_filterTag) return true;
+        }
+        return false;
+    }
+
+    void filtersChanged() {
+        m_page = 0;
+        if (m_levelInfo.size() == 0) this->download();
+        this->later(true);
+    }
+
+    void filterBar(CCMenu* menu) {
+        static char const* const FUN[] = {"FUN: ANY", "FUN: 40+", "FUN: 60+", "FUN: 80+"};
+        static char const* const RANKS[] = {"TOP: ALL", "TOP 1-150", "TOP 151-500", "TOP 501-1000", "TOP 1001+"};
+        auto tagText = "TAG: " + (m_filterTag.empty() ? std::string("ANY") : m_filterTag);
+        button(menu, tagText.c_str(), W * .2f, H - 56.f, .5f,
+            m_filterTag.empty() ? "GJ_button_04.png" : "GJ_button_01.png", [this] {
+                std::vector<std::string> tags;
+                for (auto const& e : g_catalog) {
+                    auto key = std::to_string(e.id);
+                    if (!m_levelInfo.contains(key)) continue;
+                    for (auto const& item : m_levelInfo[key]["tags"]) {
+                        auto tag = item.asString().unwrapOr("");
+                        if (std::find(tags.begin(), tags.end(), tag) == tags.end()) tags.push_back(tag);
+                    }
+                }
+                std::sort(tags.begin(), tags.end());
+                auto it = std::find(tags.begin(), tags.end(), m_filterTag);
+                if (m_filterTag.empty()) m_filterTag = tags.empty() ? "" : tags.front();
+                else if (it == tags.end() || it + 1 == tags.end()) m_filterTag.clear();
+                else m_filterTag = *(it + 1);
+                this->filtersChanged();
+            });
+        button(menu, FUN[m_filterFun], W * .5f, H - 56.f, .5f,
+            m_filterFun ? "GJ_button_01.png" : "GJ_button_04.png", [this] {
+                m_filterFun = (m_filterFun + 1) % 4;
+                this->filtersChanged();
+            });
+        button(menu, RANKS[m_filterRank], W * .8f, H - 56.f, .5f,
+            m_filterRank ? "GJ_button_01.png" : "GJ_button_04.png", [this] {
+                m_filterRank = (m_filterRank + 1) % 5;
+                this->filtersChanged();
+            });
+    }
+
     std::vector<Entry> visible() {
         auto const& source = m_tab == TAB_ALL ? g_catalog : g_lists[g_current].levels;
         std::vector<Entry> out;
         for (auto const& e : source) {
             if (m_tab != TAB_ALL && e.status != m_tab) continue;
+            if (m_tab == TAB_ALL && !this->passesFilters(e)) continue;
             if (!m_query.empty() && string::toLower(e.name).find(m_query) == std::string::npos) continue;
             out.push_back(e);
         }
@@ -632,31 +705,35 @@ protected:
 
         float const mid = W / 2;
 
-        text("Opacity", mid - 130.f, H - 70.f);
-        step("-", mid - 20.f, H - 70.f, [] { g_look.opacity -= 10; });
-        text(fmt::format("{}%", g_look.opacity), mid + 55.f, H - 70.f);
-        step("+", mid + 130.f, H - 70.f, [] { g_look.opacity += 10; });
+        text("Opacity", mid - 130.f, H - 62.f);
+        step("-", mid - 20.f, H - 62.f, [] { g_look.opacity -= 10; });
+        text(fmt::format("{}%", g_look.opacity), mid + 55.f, H - 62.f);
+        step("+", mid + 130.f, H - 62.f, [] { g_look.opacity += 10; });
 
-        text("Color", mid - 130.f, H - 110.f);
-        step("<", mid - 20.f, H - 110.f, [] { g_look.theme--; });
-        text(THEMES[g_look.theme].name, mid + 55.f, H - 110.f);
-        step(">", mid + 130.f, H - 110.f, [] { g_look.theme++; });
+        text("Color", mid - 130.f, H - 96.f);
+        step("<", mid - 20.f, H - 96.f, [] { g_look.theme--; });
+        text(THEMES[g_look.theme].name, mid + 55.f, H - 96.f);
+        step(">", mid + 130.f, H - 96.f, [] { g_look.theme++; });
 
-        text("Animations", mid - 130.f, H - 150.f);
-        step(g_look.anim ? "ON" : "OFF", mid + 55.f, H - 150.f, [] { g_look.anim = !g_look.anim; });
+        auto toggle = [&](char const* caption, bool& value, float column, float y) {
+            text(caption, mid + column, y);
+            step(value ? "ON" : "OFF", mid + column + 78.f, y, [&value] { value = !value; });
+        };
+        toggle("Animations", g_look.anim, -130.f, H - 132.f);
+        toggle("Pictures", g_look.pics, 55.f, H - 132.f);
+        toggle("Pause card", g_look.pauseCard, -130.f, H - 166.f);
+        toggle("Win card", g_look.winCard, 55.f, H - 166.f);
+        toggle("Dark menu", g_look.darkMenu, -130.f, H - 200.f);
+        if (!canShowPictures()) text("Install ImagePlus", mid + 120.f, H - 200.f);
 
-        text("Pictures", mid - 130.f, H - 190.f);
-        step(g_look.pics ? "ON" : "OFF", mid + 55.f, H - 190.f, [] { g_look.pics = !g_look.pics; });
-        if (!canShowPictures()) text("Install ImagePlus", mid + 170.f, H - 190.f);
-
-        button(menu, "BACKUP", mid - 65.f, H - 235.f, .6f, "GJ_button_01.png", [] {
+        button(menu, "BACKUP", mid - 65.f, H - 236.f, .6f, "GJ_button_01.png", [] {
             auto result = file::writeString(backupPath(), listsJson().dump());
             Notification::create(
                 result.isOk() ? "Saved to the game folder" : "Could not save",
                 result.isOk() ? NotificationIcon::Success : NotificationIcon::Error
             )->show();
         });
-        button(menu, "RESTORE", mid + 65.f, H - 235.f, .6f, "GJ_button_06.png", [this] { this->restore(); });
+        button(menu, "RESTORE", mid + 65.f, H - 236.f, .6f, "GJ_button_06.png", [this] { this->restore(); });
 
         step("RESET LOOK", mid, 40.f, [] { g_look = Look{}; });
     }
@@ -1077,6 +1154,53 @@ protected:
         }
     }
 
+    void changes(CCMenu* menu) {
+        auto saved = Mod::get()->getSavedValue<matjson::Value>("changes", matjson::Value::array());
+        button(menu, "CHECK NOW", W - 65.f, H - 24.f, .5f, "GJ_button_01.png", [this] { this->download(); });
+        centered("How the levels from your lists moved in the top", H - 54.f, .3f);
+
+        // look for news once a day
+        if (!m_changesAsked && Mod::get()->getSavedValue<std::string>("checked-day", "") != today()) {
+            m_changesAsked = true;
+            this->download();
+        }
+
+        float const listW = W - 40.f;
+        float const listH = H - 108.f;
+        float const rowH = 30.f;
+        int count = static_cast<int>(saved.size());
+        auto scroll = ScrollLayer::create({listW, listH});
+        scroll->setPosition({20.f, 38.f});
+        float total = std::max(listH, count * rowH);
+        scroll->m_contentLayer->setContentSize({listW, total});
+        int i = 0;
+        for (auto const& v : saved) {
+            int from = static_cast<int>(v["from"].asInt().unwrapOr(0));
+            int to = static_cast<int>(v["to"].asInt().unwrapOr(0));
+            auto row = CCNode::create();
+            row->setContentSize({listW, rowH - 3.f});
+            row->setPosition({0.f, total - (++i) * rowH});
+            row->addChild(CCLayerColor::create({32, 32, 42, 235}, listW, rowH - 3.f));
+            // a smaller number means the level got higher in the top
+            ccColor3B color = to < from ? ccColor3B{110, 220, 130} : ccColor3B{240, 110, 120};
+            row->addChild(CCLayerColor::create({color.r, color.g, color.b, 255}, 4.f, rowH - 3.f));
+            this->label(row, v["name"].asString().unwrapOr("?"), 12.f, 13.5f, .4f, listW - 270.f);
+            this->label(row, fmt::format("#{} > #{}", from, to), listW - 250.f, 13.5f, .36f, 100.f);
+            auto move = fmt::format("{} {}", to < from ? "UP" : "DOWN", std::abs(from - to));
+            this->label(row, move, listW - 140.f, 13.5f, .34f, 70.f)->setColor(color);
+            this->label(row, v["day"].asString().unwrapOr(""), listW - 65.f, 13.5f, .26f, 60.f)
+                ->setColor({170, 170, 190});
+            scroll->m_contentLayer->addChild(row);
+        }
+        scroll->scrollToTop();
+        m_content->addChild(scroll);
+        if (!count) centered("No changes yet", 38.f + listH / 2, .45f);
+        else button(menu, "CLEAR", W - 50.f, 18.f, .5f, "GJ_button_06.png", [this] {
+            Mod::get()->setSavedValue("changes", matjson::Value::array());
+            this->later();
+        });
+    }
+
     void stats() {
         int counts[3] = {0, 0, 0};
         int attempts = 0;
@@ -1218,6 +1342,7 @@ protected:
             {"Catalog", TAB_ALL, inCatalog},
             {"Next", TAB_NEXT, m_tab == TAB_NEXT},
             {"Career", TAB_CAREER, m_tab == TAB_CAREER},
+            {"Changes", TAB_CHANGES, m_tab == TAB_CHANGES},
             {"Stats", TAB_STATS, m_tab == TAB_STATS},
             {"Settings", TAB_SETTINGS, m_tab == TAB_SETTINGS},
         };
@@ -1262,6 +1387,10 @@ protected:
                 this->header("Settings");
                 this->settings(menu);
             }
+            else if (m_tab == TAB_CHANGES) {
+                this->header("Changes");
+                this->changes(menu);
+            }
             else if (m_tab == TAB_NEXT) {
                 this->header("Next level");
                 this->next(menu);
@@ -1282,6 +1411,8 @@ protected:
 
         if (m_tab == TAB_ALL) {
             this->header("All extremes");
+            m_levelInfo = levelInfo();
+            this->filterBar(menu);
         } else {
             this->header(g_lists[g_current].name);
             char const* tabs[] = {"WANT", "PLAYING", "DONE"};
@@ -1298,7 +1429,7 @@ protected:
 
         // list area
         float const listW = W - 40.f;
-        float const listH = H - (m_tab == TAB_ALL ? 108.f : 134.f);
+        float const listH = H - 134.f;
         float const rowH = 42.f;
         int first = m_page * PER_PAGE;
         int count = std::min(PER_PAGE, static_cast<int>(rows.size()) - first);
@@ -1327,7 +1458,8 @@ protected:
 
         if (count <= 0) {
             auto empty = CCLabelBMFont::create(
-                m_tab == TAB_ALL ? "Press LOAD to get the list" : "Nothing here yet", "bigFont.fnt");
+                m_tab == TAB_ALL && g_catalog.empty() ? "Press LOAD to get the list" : "Nothing here yet",
+                "bigFont.fnt");
             empty->setScale(.45f);
             empty->setPosition({W / 2, 62.f + listH / 2});
             m_content->addChild(empty);
@@ -1433,7 +1565,10 @@ protected:
             }
         }
 
-        if (m_tab == TAB_NEXT) info = infoText(m_levelInfo[std::to_string(e.id)]);
+        auto const key = std::to_string(e.id);
+        if (catalog && (m_tab == TAB_NEXT || info.empty()) && m_levelInfo.contains(key)) {
+            info = infoText(m_levelInfo[key]);
+        }
 
         float x = 34.f;
         float const top = info.empty() ? height / 2 : height * .66f;
@@ -1546,6 +1681,7 @@ protected:
                         if (tag.isString()) tags.push(tag);
                     }
                     info["tags"] = tags;
+                    info["points"] = static_cast<int>(v["points"].asInt().unwrapOr(0));
                     extra[std::to_string(e.id)] = info;
                 }
                 if (rows.empty()) return;
@@ -1554,11 +1690,33 @@ protected:
                 saveCatalog();
                 std::unordered_map<int, int> positions;
                 for (auto const& e : g_catalog) positions.try_emplace(e.id, e.pos);
+                auto moved = matjson::Value::array();
+                std::vector<int> seen;
                 for (auto& list : g_lists) {
                     for (auto& e : list.levels) {
-                        if (auto it = positions.find(e.id); it != positions.end()) e.pos = it->second;
+                        auto it = positions.find(e.id);
+                        if (it == positions.end()) continue;
+                        bool fresh = std::find(seen.begin(), seen.end(), e.id) == seen.end();
+                        if (fresh && e.pos && e.pos != it->second) {
+                            auto item = matjson::Value::object();
+                            item["name"] = e.name;
+                            item["from"] = e.pos;
+                            item["to"] = it->second;
+                            item["day"] = today();
+                            moved.push(item);
+                            seen.push_back(e.id);
+                        }
+                        e.pos = it->second;
                     }
                 }
+                // newest first, only the last 60
+                auto history = Mod::get()->getSavedValue<matjson::Value>("changes", matjson::Value::array());
+                for (auto const& item : history) {
+                    if (moved.size() >= 60) break;
+                    moved.push(item);
+                }
+                Mod::get()->setSavedValue("changes", moved);
+                Mod::get()->setSavedValue<std::string>("checked-day", today());
                 save();
                 m_page = 0;
                 this->refresh(true);
@@ -1625,6 +1783,102 @@ class $modify(JournalMenuLayer, MenuLayer) {
     }
 };
 
+// what the journal knows about the level being played
+struct CardData { int pos = 0; int attempts = 0; int best = 0; int points = 0; std::string name, note; };
+
+static bool cardData(GJGameLevel* level, CardData& out) {
+    load();
+    int const id = level->m_levelID.value();
+    Entry const* found = nullptr;
+    for (auto const& list : g_lists) {
+        for (auto const& e : list.levels) {
+            bool same = id > 0 && e.id == id;
+            for (auto const& c : e.copies) same = same || isCopy(c, level);
+            if (same && (!found || found->note.empty())) found = &e;
+        }
+    }
+    if (!found) {
+        for (auto const& e : g_catalog) {
+            if (id > 0 && e.id == id) { found = &e; break; }
+        }
+    }
+    if (!found) return false;
+
+    bool const original = found->id == id;
+    out.pos = found->pos;
+    out.name = found->name;
+    out.note = found->note;
+    out.attempts = totalAttempts(*found);
+    if (original) {
+        // the open level knows more than the saved copy
+        out.attempts += std::max(0, level->m_attempts.value() - progressOf(id).attempts);
+        out.best = level->m_normalPercent.value();
+    } else {
+        out.best = progressOf(found->id).percent;
+    }
+    auto info = levelInfo();
+    auto key = std::to_string(found->id);
+    if (info.contains(key)) out.points = static_cast<int>(info[key]["points"].asInt().unwrapOr(0));
+    return true;
+}
+
+static CCNode* infoCard(float width, std::vector<std::string> const& lines) {
+    float const height = 10.f + lines.size() * 13.f;
+    auto box = flatBox(width, height, CARD);
+    float y = height - 11.5f;
+    for (size_t i = 0; i < lines.size(); i++) {
+        auto l = CCLabelBMFont::create(lines[i].c_str(), "bigFont.fnt");
+        l->limitLabelWidth(width - 12.f, i ? .3f : .38f, .1f);
+        l->setAnchorPoint({0.f, .5f});
+        l->setPosition({6.f, y});
+        if (i) l->setColor({190, 190, 210});
+        box->addChild(l, 1);
+        y -= 13.f;
+    }
+    return box;
+}
+
+class $modify(JournalEndLevelLayer, EndLevelLayer) {
+    void customSetup() {
+        EndLevelLayer::customSetup();
+        auto play = PlayLayer::get();
+        if (!play || !play->m_level || play->m_isPracticeMode || play->m_isTestMode) return;
+        if (!Mod::get()->getSavedValue<bool>("ui-win-card", true)) return;
+        CardData data;
+        if (!cardData(play->m_level, data)) return;
+
+        std::vector<std::string> lines;
+        lines.push_back(data.pos ? fmt::format("#{} in AREDL", data.pos) : data.name);
+        lines.push_back(fmt::format("{} attempts", data.attempts));
+        if (data.points) lines.push_back(fmt::format("{:.1f} points", data.points / 10.0));
+
+        auto card = infoCard(92.f, lines);
+        card->setPosition({6.f, CCDirector::get()->getWinSize().height / 2 - card->getContentSize().height / 2});
+        card->setID("win-card"_spr);
+        m_mainLayer->addChild(card, 20);
+    }
+};
+
+// dark sky and ground in the main menu, the icon stays as it is
+class $modify(JournalMenuGameLayer, MenuGameLayer) {
+    void update(float dt) {
+        MenuGameLayer::update(dt);
+        if (!Mod::get()->getSavedValue<bool>("ui-dark-menu", true)) return;
+        auto paint = [](CCSprite* sprite, ccColor3B color) {
+            if (!sprite) return;
+            sprite->setColor(color);
+            for (auto child : CCArrayExt<CCNode*>(sprite->getChildren())) {
+                if (auto tile = typeinfo_cast<CCSprite*>(child)) tile->setColor(color);
+            }
+        };
+        paint(m_backgroundSprite, {26, 26, 36});
+        if (m_groundLayer) {
+            paint(m_groundLayer->m_ground1Sprite, {38, 36, 56});
+            paint(m_groundLayer->m_ground2Sprite, {52, 48, 80});
+        }
+    }
+};
+
 class $modify(JournalPlayLayer, PlayLayer) {
     void resetLevel() {
         PlayLayer::resetLevel();
@@ -1649,5 +1903,22 @@ class $modify(JournalPauseLayer, PauseLayer) {
             menu->addChild(button);
             menu->updateLayout();
         }
+
+        auto play = PlayLayer::get();
+        if (!play || !play->m_level) return;
+        if (!Mod::get()->getSavedValue<bool>("ui-pause-card", true)) return;
+        CardData data;
+        if (!cardData(play->m_level, data)) return;
+
+        std::vector<std::string> lines;
+        lines.push_back(data.pos ? fmt::format("#{} {}", data.pos, data.name) : data.name);
+        lines.push_back(fmt::format("Best {}%   {} att", data.best, data.attempts));
+        if (!data.note.empty()) lines.push_back(data.note);
+
+        auto card = infoCard(140.f, lines);
+        auto const size = CCDirector::get()->getWinSize();
+        card->setPosition({6.f, size.height - card->getContentSize().height - 6.f});
+        card->setID("pause-card"_spr);
+        this->addChild(card, 20);
     }
 };

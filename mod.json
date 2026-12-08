@@ -1,7 +1,7 @@
 {
     "geode": "5.11.2",
     "gd": { "win": "2.2081" },
-    "version": "v2.2.0",
+    "version": "v2.3.0",
     "id": "igor.demon-journal",
     "name": "Demon Journal",
     "developer": "Igor",
