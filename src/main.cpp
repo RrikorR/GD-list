@@ -1,6 +1,7 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/MenuLayer.hpp>
 #include <Geode/modify/PauseLayer.hpp>
+#include <Geode/modify/PlayLayer.hpp>
 #include <Geode/ui/TextInput.hpp>
 #include <Geode/ui/ScrollLayer.hpp>
 #include <Geode/utils/web.hpp>
@@ -8,11 +9,13 @@
 
 #include <algorithm>
 #include <cctype>
+#include <ctime>
+#include <random>
 
 using namespace geode::prelude;
 
 // ---------- data ----------
-struct Entry { int id = 0; int pos = 0; int status = 0; std::string name; };
+struct Entry { int id = 0; int pos = 0; int status = 0; std::string name; std::string note; std::string date; };
 struct List { std::string name; std::vector<Entry> levels; };
 
 static std::vector<List> g_lists;
@@ -24,6 +27,9 @@ static bool g_loaded = false;
 static constexpr char const* STATUS[] = {"WANT", "PLAYING", "DONE"};
 static constexpr int TAB_ALL = 3;
 static constexpr int TAB_SETTINGS = 4;
+static constexpr int TAB_STATS = 5;
+static constexpr int TAB_RENAME = 6;
+static constexpr int TAB_LEVEL = 7;
 static constexpr int PER_PAGE = 50;
 
 static matjson::Value toJson(Entry const& e) {
@@ -32,6 +38,8 @@ static matjson::Value toJson(Entry const& e) {
     v["pos"] = e.pos;
     v["status"] = e.status;
     v["name"] = e.name;
+    v["note"] = e.note;
+    v["date"] = e.date;
     return v;
 }
 
@@ -41,6 +49,8 @@ static Entry fromJson(matjson::Value const& v) {
     e.pos = static_cast<int>(v["pos"].asInt().unwrapOr(0));
     e.status = std::clamp(static_cast<int>(v["status"].asInt().unwrapOr(0)), 0, 2);
     e.name = v["name"].asString().unwrapOr("?");
+    e.note = v["note"].asString().unwrapOr("");
+    e.date = v["date"].asString().unwrapOr("");
     return e;
 }
 
@@ -81,13 +91,13 @@ static void load() {
     // first launch: the levels from the web app
     if (g_lists.empty()) {
         g_lists.push_back({"My levels", {
-            {83570278, 1126, 0, "Totem"},
-            {81753058, 951, 0, "Tron"},
-            {113220284, 79, 0, "The Plunge"},
-            {77114615, 1368, 2, "doradura"},
-            {61079355, 1650, 2, "Acu"},
-            {114784521, 1571, 2, "goober land"},
-            {114933189, 1652, 2, "Through The Decay"},
+            {83570278, 1126, 0, "Totem", "", ""},
+            {81753058, 951, 0, "Tron", "", ""},
+            {113220284, 79, 0, "The Plunge", "", ""},
+            {77114615, 1368, 2, "doradura", "", ""},
+            {61079355, 1650, 2, "Acu", "", ""},
+            {114784521, 1571, 2, "goober land", "", ""},
+            {114933189, 1652, 2, "Through The Decay", "", ""},
         }});
     }
     g_current = std::clamp(
@@ -102,6 +112,51 @@ static Entry* findEntry(int id) {
         if (e.id == id) return &e;
     }
     return nullptr;
+}
+
+// ---------- game data ----------
+struct Progress { bool known = false; int percent = 0; int attempts = 0; };
+
+// what the game itself remembers about a level
+static Progress progressOf(int id) {
+    Progress p;
+    if (auto level = GameLevelManager::get()->getSavedLevel(id)) {
+        p.known = true;
+        p.percent = level->m_normalPercent.value();
+        p.attempts = level->m_attempts.value();
+    }
+    return p;
+}
+
+static std::string today() {
+    std::time_t now = std::time(nullptr);
+    std::tm* t = std::localtime(&now);
+    if (!t) return "";
+    return fmt::format("{:02}.{:02}.{}", t->tm_mday, t->tm_mon + 1, t->tm_year + 1900);
+}
+
+// a finished level moves to DONE in every list that has it
+static void markDone(int id) {
+    load();
+    bool changed = false;
+    for (auto& list : g_lists) {
+        for (auto& e : list.levels) {
+            if (e.id != id || e.status == 2) continue;
+            e.status = 2;
+            e.date = today();
+            changed = true;
+        }
+    }
+    if (changed) save();
+}
+
+static void openYouTube(std::string const& name) {
+    std::string query;
+    for (unsigned char c : name) {
+        if (std::isalnum(c)) query += static_cast<char>(c);
+        else query += fmt::format("%{:02X}", c);
+    }
+    web::openLinkInBrowser("https://www.youtube.com/results?search_query=" + query + "+geometry+dash");
 }
 
 // ---------- look ----------
@@ -141,6 +196,9 @@ protected:
     int m_tab = 0;
     int m_page = 0;
     std::string m_query;
+    int m_listTab = 0;
+    int m_selected = 0;
+    std::string m_newName;
     async::TaskHolder<web::WebResponse> m_request;
 
     // the window fills the whole screen
@@ -275,6 +333,131 @@ protected:
         step("RESET", mid, 40.f, [] { g_look = Look{}; });
     }
 
+    void centered(std::string const& value, float y, float scale, char const* font = "bigFont.fnt") {
+        auto l = CCLabelBMFont::create(value.c_str(), font);
+        l->limitLabelWidth(W - 60.f, scale, .1f);
+        l->setPosition({W / 2, y});
+        m_content->addChild(l);
+    }
+
+    void open(int screen) {
+        m_tab = screen;
+        m_page = 0;
+        this->later(screen < TAB_SETTINGS);
+    }
+
+    void openLevel(int id) {
+        m_selected = id;
+        this->open(TAB_LEVEL);
+    }
+
+    // go to the level page in the game
+    void play(int id) {
+        if (PlayLayer::get()) {
+            Notification::create("Exit the level first", NotificationIcon::Info)->show();
+            return;
+        }
+        Loader::get()->queueInMainThread([self = Ref(this), id] {
+            if (!self->getParent()) return;
+            self->onClose(nullptr);
+            CCScene* scene = nullptr;
+            if (auto level = GameLevelManager::get()->getSavedLevel(id)) {
+                scene = LevelInfoLayer::scene(level, false);
+            } else {
+                auto search = GJSearchObject::create(SearchType::Search, std::to_string(id));
+                scene = LevelBrowserLayer::scene(search);
+            }
+            CCDirector::get()->pushScene(CCTransitionFade::create(.5f, scene));
+        });
+    }
+
+    void stats() {
+        int counts[3] = {0, 0, 0};
+        int attempts = 0;
+        Entry const* hardest = nullptr;
+        for (auto const& e : g_lists[g_current].levels) {
+            counts[e.status]++;
+            attempts += progressOf(e.id).attempts;
+            if (e.status == 2 && e.pos && (!hardest || e.pos < hardest->pos)) hardest = &e;
+        }
+        centered(g_lists[g_current].name, H - 65.f, .7f, "goldFont.fnt");
+        centered(fmt::format("Levels: {}", g_lists[g_current].levels.size()), H - 105.f, .55f);
+        centered(fmt::format("Done: {}", counts[2]), H - 135.f, .55f);
+        centered(fmt::format("Playing: {}   Want: {}", counts[1], counts[0]), H - 165.f, .55f);
+        centered(fmt::format("Attempts: {}", attempts), H - 195.f, .55f);
+        centered(hardest
+            ? fmt::format("Hardest done: #{} {}", hardest->pos, hardest->name)
+            : std::string("Hardest done: -"), H - 235.f, .55f, "goldFont.fnt");
+    }
+
+    void rename(CCMenu* menu) {
+        m_newName = g_lists[g_current].name;
+        centered("New name of the list", H - 80.f, .55f);
+        auto input = TextInput::create(250.f, "Name");
+        input->setCommonFilter(CommonFilter::Any);
+        input->setMaxCharCount(24);
+        input->setString(m_newName);
+        input->setCallback([this](std::string const& text) { m_newName = text; });
+        input->setPosition({W / 2, H - 125.f});
+        m_content->addChild(input);
+        button(menu, "SAVE", W / 2, H - 185.f, .7f, "GJ_button_01.png", [this] {
+            if (!m_newName.empty()) {
+                g_lists[g_current].name = m_newName;
+                save();
+            }
+            this->open(m_listTab);
+        });
+    }
+
+    // one level: progress, date, note
+    void details(CCMenu* menu) {
+        auto entry = findEntry(m_selected);
+        if (!entry) {
+            this->open(m_listTab);
+            return;
+        }
+        int id = entry->id;
+        std::string name = entry->name;
+        auto progress = progressOf(id);
+
+        centered(entry->pos ? fmt::format("#{} {}", entry->pos, name) : name, H - 62.f, .8f, "goldFont.fnt");
+        centered(fmt::format("ID {}   {}", id, STATUS[entry->status]), H - 90.f, .45f);
+        centered(progress.known
+            ? fmt::format("Best: {}%   Attempts: {}", progress.percent, progress.attempts)
+            : std::string("No progress yet"), H - 118.f, .5f);
+        if (!entry->date.empty()) centered("Completed: " + entry->date, H - 143.f, .45f);
+
+        centered("Note", H - 170.f, .45f, "goldFont.fnt");
+        auto input = TextInput::create(W - 120.f, "Hard part at 57%...");
+        input->setCommonFilter(CommonFilter::Any);
+        input->setMaxCharCount(80);
+        input->setString(entry->note);
+        input->setCallback([id](std::string const& text) {
+            if (auto e = findEntry(id)) {
+                e->note = text;
+                save();
+            }
+        });
+        input->setPosition({W / 2, H - 200.f});
+        m_content->addChild(input);
+
+        button(menu, "PLAY", W / 2 - 60.f, 45.f, .7f, "GJ_button_01.png", [this, id] { this->play(id); });
+        button(menu, "YOUTUBE", W / 2 + 60.f, 45.f, .7f, "GJ_button_06.png", [name] { openYouTube(name); });
+    }
+
+    void randomLevel() {
+        std::vector<int> ids;
+        for (auto const& e : g_lists[g_current].levels) {
+            if (e.status == 0) ids.push_back(e.id);
+        }
+        if (ids.empty()) {
+            Notification::create("Nothing in WANT", NotificationIcon::Info)->show();
+            return;
+        }
+        static std::mt19937 rng{std::random_device{}()};
+        this->openLevel(ids[rng() % ids.size()]);
+    }
+
     // redraw on the next frame: never delete a button inside its own callback
     void later(bool animate = false) {
         Loader::get()->queueInMainThread([self = Ref(this), animate] {
@@ -286,15 +469,23 @@ protected:
         m_content->removeAllChildren();
         auto menu = menuOn(m_content);
 
-        bool inSettings = m_tab == TAB_SETTINGS;
-        m_search->setVisible(!inSettings);
-        m_search->setEnabled(!inSettings);
-        button(menu, inSettings ? "BACK" : "SETTINGS", W - 55.f, H - 22.f, .45f, "GJ_button_04.png",
-            [this, inSettings] { m_tab = inSettings ? 0 : TAB_SETTINGS; m_page = 0; this->later(true); });
-        if (inSettings) {
-            this->settings(menu);
+        bool sub = m_tab >= TAB_SETTINGS;
+        if (!sub) m_listTab = m_tab;
+        m_search->setVisible(!sub);
+        m_search->setEnabled(!sub);
+        if (sub) {
+            button(menu, "BACK", W - 55.f, H - 22.f, .45f, "GJ_button_04.png",
+                [this] { this->open(m_listTab); });
+            if (m_tab == TAB_SETTINGS) this->settings(menu);
+            else if (m_tab == TAB_STATS) this->stats();
+            else if (m_tab == TAB_RENAME) this->rename(menu);
+            else this->details(menu);
             return;
         }
+        button(menu, "SETTINGS", W - 55.f, H - 22.f, .45f, "GJ_button_04.png",
+            [this] { this->open(TAB_SETTINGS); });
+        button(menu, "STATS", W - 140.f, H - 22.f, .45f, "GJ_button_04.png",
+            [this] { this->open(TAB_STATS); });
 
         // tabs
         char const* tabs[] = {"WANT", "PLAYING", "DONE", "FULL LIST"};
@@ -360,6 +551,9 @@ protected:
                 save();
                 this->later(true);
             });
+            if (m_tab == 0) {
+                button(menu, "RANDOM", 140.f, 40.f, .5f, "GJ_button_02.png", [this] { this->randomLevel(); });
+            }
         }
 
         // list switcher
@@ -371,6 +565,7 @@ protected:
         button(menu, ">", W / 2 + 70.f, 18.f, .45f, "GJ_button_04.png", [this] { this->switchList(1); });
 
         if (m_tab != TAB_ALL) {
+            button(menu, "RENAME", 55.f, 15.f, .45f, "GJ_button_04.png", [this] { this->open(TAB_RENAME); });
             button(menu, "NEW LIST", W - 55.f, 15.f, .45f, "GJ_button_01.png", [this] {
                 g_lists.push_back({fmt::format("List {}", g_lists.size() + 1), {}});
                 g_current = static_cast<int>(g_lists.size()) - 1;
@@ -396,7 +591,7 @@ protected:
                     for (auto const& e : g_catalog) {
                         if (e.id == id) { pos = e.pos; break; }
                     }
-                    g_lists[g_current].levels.push_back({id, pos, 1, levelName});
+                    g_lists[g_current].levels.push_back({id, pos, 1, levelName, "", ""});
                     save();
                     this->later();
                 });
@@ -428,20 +623,26 @@ protected:
         }
 
         auto text = e.pos ? fmt::format("#{} {}", e.pos, e.name) : e.name;
-        this->label(row, text, 28.f, height / 2, .45f, width - 165.f);
+        this->label(row, text, 28.f, height / 2, .45f, width - 340.f);
+
+        // date of completion, or the best percent and attempts from the game
+        std::string info = e.date;
+        if (info.empty()) {
+            auto progress = progressOf(e.id);
+            if (progress.known && progress.attempts > 0) {
+                info = fmt::format("{}% {}att", progress.percent, progress.attempts);
+            }
+        }
+        if (!info.empty()) this->label(row, info, width - 305.f, height / 2, .35f, 76.f);
 
         auto menu = menuOn(row);
         int id = e.id;
         std::string name = e.name;
 
-        button(menu, "YT", width - 112.f, height / 2, .42f, "GJ_button_06.png", [name] {
-            std::string query;
-            for (unsigned char c : name) {
-                if (std::isalnum(c)) query += static_cast<char>(c);
-                else query += fmt::format("%{:02X}", c);
-            }
-            web::openLinkInBrowser("https://www.youtube.com/results?search_query=" + query + "+geometry+dash");
-        });
+        float const playX = m_tab == TAB_ALL ? width - 165.f : width - 200.f;
+        float const ytX = m_tab == TAB_ALL ? width - 112.f : width - 158.f;
+        button(menu, "PLAY", playX, height / 2, .42f, "GJ_button_01.png", [this, id] { this->play(id); });
+        button(menu, "YT", ytX, height / 2, .42f, "GJ_button_06.png", [name] { openYouTube(name); });
 
         if (m_tab == TAB_ALL) {
             bool have = findEntry(id);
@@ -455,9 +656,15 @@ protected:
                     this->later();
                 });
         } else {
+            button(menu, "INFO", width - 118.f, height / 2, .4f,
+                e.note.empty() ? "GJ_button_04.png" : "GJ_button_02.png",
+                [this, id] { this->openLevel(id); });
             // tap the status to move WANT -> PLAYING -> DONE
             button(menu, STATUS[e.status], width - 62.f, height / 2, .38f, "GJ_button_01.png", [this, id] {
-                if (auto entry = findEntry(id)) entry->status = (entry->status + 1) % 3;
+                if (auto entry = findEntry(id)) {
+                    entry->status = (entry->status + 1) % 3;
+                    if (entry->status != 2) entry->date.clear();
+                }
                 save();
                 this->later();
             });
@@ -557,6 +764,16 @@ class $modify(JournalMenuLayer, MenuLayer) {
             menu->updateLayout();
         }
         return true;
+    }
+};
+
+class $modify(JournalPlayLayer, PlayLayer) {
+    void levelComplete() {
+        // practice mode and start positions do not count
+        bool counts = !m_isPracticeMode && !m_isTestMode;
+        int id = m_level ? m_level->m_levelID.value() : 0;
+        PlayLayer::levelComplete();
+        if (counts && id > 0) markDone(id);
     }
 };
 
