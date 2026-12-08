@@ -4,6 +4,7 @@
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/ui/TextInput.hpp>
 #include <Geode/ui/ScrollLayer.hpp>
+#include <Geode/ui/LazySprite.hpp>
 #include <Geode/utils/web.hpp>
 #include <Geode/utils/async.hpp>
 #include <Geode/utils/file.hpp>
@@ -11,6 +12,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <ctime>
 #include <random>
 #include <unordered_map>
@@ -221,7 +223,7 @@ static std::string today() {
 }
 
 // a finished level moves to DONE in every list that has it
-static void markDone(int id) {
+static bool markDone(int id) {
     load();
     bool changed = false;
     for (auto& list : g_lists) {
@@ -233,6 +235,7 @@ static void markDone(int id) {
         }
     }
     if (changed) save();
+    return changed;
 }
 
 static void openYouTube(std::string const& name) {
@@ -252,7 +255,7 @@ static Theme const THEMES[] = {
 };
 static constexpr int THEME_COUNT = 6;
 
-struct Look { int opacity = 65; int theme = 0; bool anim = true; };
+struct Look { int opacity = 65; int theme = 0; bool anim = true; bool pics = true; };
 static Look g_look;
 
 static int savedInt(char const* key, int fallback, int low, int high) {
@@ -264,12 +267,103 @@ static void loadLook() {
     g_look.opacity = savedInt("ui-opacity", 65, 20, 100);
     g_look.theme = savedInt("ui-theme", 0, 0, THEME_COUNT - 1);
     g_look.anim = Mod::get()->getSavedValue<bool>("ui-anim", true);
+    g_look.pics = Mod::get()->getSavedValue<bool>("ui-pics", true);
 }
 
 static void saveLook() {
     Mod::get()->setSavedValue<int64_t>("ui-opacity", g_look.opacity);
     Mod::get()->setSavedValue<int64_t>("ui-theme", g_look.theme);
     Mod::get()->setSavedValue<bool>("ui-anim", g_look.anim);
+    Mod::get()->setSavedValue<bool>("ui-pics", g_look.pics);
+}
+
+// ---------- pictures and effects ----------
+// WebP pictures can only be decoded with the ImagePlus mod installed
+static bool canShowPictures() {
+    return Loader::get()->isModLoaded("prevter.imageplus");
+}
+
+// a moment from the level (Level Thumbnails server), cropped to the box
+static void addPicture(CCNode* parent, int id, float x, float y, float width, float height) {
+    if (!g_look.pics || id <= 0 || !canShowPictures()) return;
+
+    auto clip = CCClippingNode::create(CCLayerColor::create({255, 255, 255, 255}, width, height));
+    clip->setPosition({x, y});
+
+    auto picture = LazySprite::create({width, height}, false);
+    picture->setVisible(false);
+    picture->setLoadCallback([picture, width, height](Result<> result) {
+        if (result.isErr()) return;
+        auto size = picture->getContentSize();
+        if (size.width <= 0.f || size.height <= 0.f) return;
+        picture->setScale(std::max(width / size.width, height / size.height));
+        picture->setPosition({width / 2, height / 2});
+        picture->setVisible(true);
+        if (g_look.anim) {
+            picture->setOpacity(0);
+            picture->runAction(CCFadeIn::create(.35f));
+        }
+    });
+    picture->loadFromUrl(fmt::format("https://levelthumbs.prevter.me/thumbnail/{}/small", id));
+    clip->addChild(picture);
+
+    // darker on the left so the name stays readable
+    auto shade = CCLayerGradient::create({0, 0, 0, 215}, {0, 0, 0, 70}, {1.f, 0.f});
+    shade->setContentSize({width, height});
+    clip->addChild(shade);
+    parent->addChild(clip);
+}
+
+// colour of the position, hotter for harder levels
+static ccColor3B rankColor(int pos) {
+    if (pos <= 0) return {255, 255, 255};
+    if (pos <= 75) return {255, 80, 80};
+    if (pos <= 150) return {255, 145, 45};
+    if (pos <= 500) return {255, 215, 60};
+    if (pos <= 1000) return {195, 125, 255};
+    return {95, 195, 255};
+}
+
+static void removeLater(CCNode* node, CCFiniteTimeAction* action) {
+    node->runAction(CCSequence::create(
+        action, CCCallFunc::create(node, callfunc_selector(CCNode::removeFromParent)), nullptr
+    ));
+}
+
+// a burst of stars when a level from a list is finished
+static void celebrate() {
+    Notification::create("Added to DONE", NotificationIcon::Success)->show();
+    loadLook();
+    auto scene = CCDirector::get()->getRunningScene();
+    if (!g_look.anim || !scene) return;
+    auto win = CCDirector::get()->getWinSize();
+    CCPoint const middle = {win.width / 2, win.height / 2};
+
+    auto text = CCLabelBMFont::create("DONE!", "goldFont.fnt");
+    text->setPosition({middle.x, middle.y + 60.f});
+    text->setScale(0.f);
+    scene->addChild(text, 1000);
+    removeLater(text, CCSequence::create(
+        CCEaseElasticOut::create(CCScaleTo::create(.8f, 1.8f)),
+        CCDelayTime::create(1.2f),
+        CCFadeOut::create(.5f),
+        nullptr
+    ));
+
+    for (int i = 0; i < 28; i++) {
+        auto star = CCSprite::createWithSpriteFrameName("GJ_starsIcon_001.png");
+        if (!star) return;
+        float angle = i * 6.2831853f / 28.f;
+        float distance = 110.f + (i * 37 % 90);
+        star->setPosition(middle);
+        star->setScale(.5f + (i % 4) * .15f);
+        scene->addChild(star, 999);
+        star->runAction(CCRotateBy::create(1.3f, 540.f));
+        star->runAction(CCSequence::create(CCDelayTime::create(.6f), CCFadeOut::create(.7f), nullptr));
+        removeLater(star, CCEaseExponentialOut::create(CCMoveBy::create(
+            1.3f, {std::cos(angle) * distance, std::sin(angle) * distance}
+        )));
+    }
 }
 
 // ---------- popup ----------
@@ -404,18 +498,22 @@ protected:
 
         float const mid = W / 2;
 
-        text("Opacity", mid - 130.f, H - 100.f);
-        step("-", mid - 20.f, H - 100.f, [] { g_look.opacity -= 10; });
-        text(fmt::format("{}%", g_look.opacity), mid + 55.f, H - 100.f);
-        step("+", mid + 130.f, H - 100.f, [] { g_look.opacity += 10; });
+        text("Opacity", mid - 130.f, H - 70.f);
+        step("-", mid - 20.f, H - 70.f, [] { g_look.opacity -= 10; });
+        text(fmt::format("{}%", g_look.opacity), mid + 55.f, H - 70.f);
+        step("+", mid + 130.f, H - 70.f, [] { g_look.opacity += 10; });
 
-        text("Color", mid - 130.f, H - 145.f);
-        step("<", mid - 20.f, H - 145.f, [] { g_look.theme--; });
-        text(THEMES[g_look.theme].name, mid + 55.f, H - 145.f);
-        step(">", mid + 130.f, H - 145.f, [] { g_look.theme++; });
+        text("Color", mid - 130.f, H - 110.f);
+        step("<", mid - 20.f, H - 110.f, [] { g_look.theme--; });
+        text(THEMES[g_look.theme].name, mid + 55.f, H - 110.f);
+        step(">", mid + 130.f, H - 110.f, [] { g_look.theme++; });
 
-        text("Animations", mid - 130.f, H - 190.f);
-        step(g_look.anim ? "ON" : "OFF", mid + 55.f, H - 190.f, [] { g_look.anim = !g_look.anim; });
+        text("Animations", mid - 130.f, H - 150.f);
+        step(g_look.anim ? "ON" : "OFF", mid + 55.f, H - 150.f, [] { g_look.anim = !g_look.anim; });
+
+        text("Pictures", mid - 130.f, H - 190.f);
+        step(g_look.pics ? "ON" : "OFF", mid + 55.f, H - 190.f, [] { g_look.pics = !g_look.pics; });
+        if (!canShowPictures()) text("Install ImagePlus", mid + 170.f, H - 190.f);
 
         button(menu, "BACKUP", mid - 65.f, H - 235.f, .6f, "GJ_button_01.png", [] {
             auto result = file::writeString(backupPath(), listsJson().dump());
@@ -439,7 +537,7 @@ protected:
     void open(int screen) {
         m_tab = screen;
         m_page = 0;
-        this->later(screen < TAB_SETTINGS);
+        this->later(true);
     }
 
     void openLevel(int id) {
@@ -636,6 +734,7 @@ protected:
         std::string name = entry->name;
         auto progress = progressOf(id);
 
+        addPicture(m_content, id, 40.f, H - 80.f, W - 80.f, 38.f);
         centered(entry->pos ? fmt::format("#{} {}", entry->pos, name) : name, H - 62.f, .8f, "goldFont.fnt");
         centered(fmt::format("ID {}   {}", id, STATUS[entry->status]), H - 90.f, .45f);
         int attempts = totalAttempts(*entry);
@@ -702,6 +801,12 @@ protected:
 
     void refresh(bool animate) {
         m_content->removeAllChildren();
+        m_content->stopAllActions();
+        m_content->setPosition({0.f, 0.f});
+        if (animate && g_look.anim) {
+            m_content->setPosition({40.f, 0.f});
+            m_content->runAction(CCEaseExponentialOut::create(CCMoveTo::create(.35f, {0.f, 0.f})));
+        }
         auto menu = menuOn(m_content);
 
         bool sub = m_tab >= TAB_SETTINGS;
@@ -738,7 +843,7 @@ protected:
         // list area
         float const listW = W - 40.f;
         float const listH = H - 140.f;
-        float const rowH = 30.f;
+        float const rowH = 42.f;
         int first = m_page * PER_PAGE;
         int count = std::min(PER_PAGE, static_cast<int>(rows.size()) - first);
 
@@ -850,16 +955,34 @@ protected:
         )));
         row->addChild(bg);
 
-        auto saw = CCSprite::createWithSpriteFrameName("GJ_starsIcon_001.png");
-        if (saw) {
-            saw->setScale(.7f);
-            saw->setPosition({14.f, height / 2});
-            if (g_look.anim) saw->runAction(CCRepeatForever::create(CCRotateBy::create(4.f, 360.f)));
-            row->addChild(saw);
+        addPicture(row, e.id, 0.f, 0.f, width, height);
+
+        // frame and a stripe in the colour of the position
+        auto color = rankColor(e.pos);
+        auto stripe = CCLayerColor::create({color.r, color.g, color.b, 255}, 4.f, height);
+        row->addChild(stripe);
+        for (float y : {0.f, height - 1.f}) {
+            auto line = CCLayerColor::create({color.r, color.g, color.b, 110}, width, 1.f);
+            line->setPosition({0.f, y});
+            row->addChild(line);
         }
 
-        auto text = e.pos ? fmt::format("#{} {}", e.pos, e.name) : e.name;
-        this->label(row, text, 28.f, height / 2, .45f, width - 340.f);
+        bool done = m_tab != TAB_ALL && e.status == 2;
+        auto icon = CCSprite::createWithSpriteFrameName(done ? "GJ_completesIcon_001.png" : "GJ_starsIcon_001.png");
+        if (icon) {
+            icon->setScale(.7f);
+            icon->setPosition({18.f, height / 2});
+            if (g_look.anim && !done) icon->runAction(CCRepeatForever::create(CCRotateBy::create(4.f, 360.f)));
+            row->addChild(icon);
+        }
+
+        float x = 34.f;
+        if (e.pos) {
+            auto rank = this->label(row, fmt::format("#{}", e.pos), x, height / 2, .45f, 60.f);
+            rank->setColor(color);
+            x += rank->getScaledContentSize().width + 7.f;
+        }
+        this->label(row, e.name, x, height / 2, .45f, width - 310.f - x);
 
         // date of completion, or the best percent and attempts from the game
         std::string info = e.date;
@@ -1037,7 +1160,7 @@ class $modify(JournalPlayLayer, PlayLayer) {
         bool counts = !m_isPracticeMode && !m_isTestMode;
         int id = m_level ? m_level->m_levelID.value() : 0;
         PlayLayer::levelComplete();
-        if (counts && id > 0) markDone(id);
+        if (counts && id > 0 && markDone(id)) celebrate();
     }
 };
 
