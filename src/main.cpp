@@ -1058,7 +1058,8 @@ protected:
         if (!count) centered("Nothing in this range", 38.f + listH / 2, .45f);
 
         // tap to go through the gameplay tags of this range
-        button(menu, m_tag.empty() ? std::string("TAG: ANY") : "TAG: " + m_tag, 80.f, 18.f, .5f,
+        auto tagText = "TAG: " + (m_tag.empty() ? std::string("ANY") : m_tag);
+        button(menu, tagText.c_str(), 80.f, 18.f, .5f,
             "GJ_button_04.png", [this, tags] {
                 auto it = std::find(tags.begin(), tags.end(), m_tag);
                 if (m_tag.empty()) m_tag = tags.empty() ? "" : tags.front();
