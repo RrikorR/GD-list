@@ -43,6 +43,7 @@ static constexpr int TAB_RENAME = 6;
 static constexpr int TAB_LEVEL = 7;
 static constexpr int TAB_COPIES = 8;
 static constexpr int TAB_CAREER = 9;
+static constexpr int TAB_NEXT = 10;
 static constexpr int PER_PAGE = 50;
 static constexpr size_t MAX_COPIES = 5;
 
@@ -444,6 +445,36 @@ static std::vector<Completion> completions() {
     return out;
 }
 
+// ---------- next level ----------
+// extra AREDL data that the catalog rows do not keep
+static matjson::Value levelInfo() {
+    return Mod::get()->getSavedValue<matjson::Value>("level-info", matjson::Value::object());
+}
+
+static std::string infoText(matjson::Value const& info) {
+    std::string text;
+    int enjoy = static_cast<int>(info["enjoy"].asInt().unwrapOr(-1));
+    int tier = static_cast<int>(info["tier"].asInt().unwrapOr(0));
+    if (enjoy >= 0) text += fmt::format("Fun {}   ", enjoy);
+    if (tier > 0) text += fmt::format("Tier {}   ", tier);
+    int shown = 0;
+    for (auto const& tag : info["tags"]) {
+        if (shown == 3) break;
+        if (shown++) text += ", ";
+        text += tag.asString().unwrapOr("");
+    }
+    return text;
+}
+
+// position of the hardest finished level, 0 if there is none
+static int hardestPosition() {
+    int best = 0;
+    for (auto const& c : completions()) {
+        if (c.pos && (!best || c.pos < best)) best = c.pos;
+    }
+    return best;
+}
+
 // ---------- popup ----------
 class JournalPopup : public geode::Popup {
 protected:
@@ -459,6 +490,11 @@ protected:
     std::string m_newName;
     std::string m_copyId;
     std::string m_userName;
+    matjson::Value m_levelInfo;
+    std::string m_tag;
+    int m_range = 1;
+    int m_offset = 0;
+    bool m_infoAsked = false;
     bool m_profileAsked = false;
     async::TaskHolder<web::WebResponse> m_profileRequest;
     int m_moveTo = 0;
@@ -940,6 +976,106 @@ protected:
         if (!loaded && !m_profileAsked) this->loadProfile();
     }
 
+    void next(CCMenu* menu) {
+        m_levelInfo = levelInfo();
+        if (g_catalog.empty() || m_levelInfo.size() == 0) {
+            centered("Loading data from AREDL...", H / 2 + 20.f, .45f);
+            button(menu, "LOAD", W / 2, H / 2 - 15.f, .7f, "GJ_button_01.png", [this] { this->download(); });
+            if (!m_infoAsked) {
+                m_infoAsked = true;
+                this->download();
+            }
+            return;
+        }
+
+        int const hardest = hardestPosition();
+        int const last = g_catalog.back().pos;
+        int const base = hardest ? hardest : last;
+        // a smaller position is a harder level
+        std::pair<int, int> const ranges[] = {
+            {base, base + std::max(20, base * 15 / 100)},
+            {base - std::max(20, base * 15 / 100), base - 1},
+            {base - std::max(60, base * 40 / 100), base - std::max(20, base * 15 / 100) - 1},
+        };
+        auto [from, to] = ranges[m_range];
+
+        std::vector<int> beaten;
+        for (auto const& c : completions()) beaten.push_back(c.id);
+
+        std::vector<std::string> tags;
+        std::vector<std::pair<int, Entry>> found;
+        for (auto const& e : g_catalog) {
+            if (e.pos < from || e.pos > to) continue;
+            if (std::find(beaten.begin(), beaten.end(), e.id) != beaten.end()) continue;
+            auto key = std::to_string(e.id);
+            if (!m_levelInfo.contains(key)) continue;
+            auto const& info = m_levelInfo[key];
+            bool match = m_tag.empty();
+            for (auto const& item : info["tags"]) {
+                auto tag = item.asString().unwrapOr("");
+                if (std::find(tags.begin(), tags.end(), tag) == tags.end()) tags.push_back(tag);
+                if (tag == m_tag) match = true;
+            }
+            if (match) found.push_back({static_cast<int>(info["enjoy"].asInt().unwrapOr(-1)), e});
+        }
+        // the most enjoyable levels first
+        std::stable_sort(found.begin(), found.end(), [](auto const& a, auto const& b) {
+            return a.first > b.first;
+        });
+        std::sort(tags.begin(), tags.end());
+
+        char const* const names[] = {"EASIER", "NEXT STEP", "CHALLENGE"};
+        for (int i = 0; i < 3; i++) {
+            button(menu, names[i], W / 2 + (i - 1) * 100.f, H - 56.f, .55f,
+                i == m_range ? "GJ_button_01.png" : "GJ_button_04.png", [this, i] {
+                    m_range = i;
+                    m_offset = 0;
+                    this->later(true);
+                });
+        }
+        centered(hardest ? fmt::format("Your hardest: #{}", hardest) : std::string("No completions yet, starting from the easiest"),
+            H - 78.f, .3f);
+
+        int const shown = 8;
+        int count = static_cast<int>(found.size());
+        if (m_offset >= count) m_offset = 0;
+        int rowCount = std::min(shown, count - m_offset);
+
+        float const listW = W - 40.f;
+        float const listH = H - 128.f;
+        float const rowH = 42.f;
+        auto scroll = ScrollLayer::create({listW, listH});
+        scroll->setPosition({20.f, 38.f});
+        float total = std::max(listH, rowCount * rowH);
+        scroll->m_contentLayer->setContentSize({listW, total});
+        for (int i = 0; i < rowCount; i++) {
+            auto row = this->makeRow(found[m_offset + i].second, listW, rowH - 3.f);
+            row->setPosition({0.f, total - (i + 1) * rowH});
+            scroll->m_contentLayer->addChild(row);
+        }
+        scroll->scrollToTop();
+        m_content->addChild(scroll);
+        if (!count) centered("Nothing in this range", 38.f + listH / 2, .45f);
+
+        // tap to go through the gameplay tags of this range
+        button(menu, m_tag.empty() ? std::string("TAG: ANY") : "TAG: " + m_tag, 80.f, 18.f, .5f,
+            "GJ_button_04.png", [this, tags] {
+                auto it = std::find(tags.begin(), tags.end(), m_tag);
+                if (m_tag.empty()) m_tag = tags.empty() ? "" : tags.front();
+                else if (it == tags.end() || it + 1 == tags.end()) m_tag.clear();
+                else m_tag = *(it + 1);
+                m_offset = 0;
+                this->later(true);
+            });
+        centered(fmt::format("{} levels", count), 18.f, .3f);
+        if (count > shown) {
+            button(menu, "OTHERS", W - 60.f, 18.f, .55f, "GJ_button_02.png", [this] {
+                m_offset += 8;
+                this->later(true);
+            });
+        }
+    }
+
     void stats() {
         int counts[3] = {0, 0, 0};
         int attempts = 0;
@@ -1079,6 +1215,7 @@ protected:
         Item const items[] = {
             {"Lists", 0, inList},
             {"Catalog", TAB_ALL, inCatalog},
+            {"Next", TAB_NEXT, m_tab == TAB_NEXT},
             {"Career", TAB_CAREER, m_tab == TAB_CAREER},
             {"Stats", TAB_STATS, m_tab == TAB_STATS},
             {"Settings", TAB_SETTINGS, m_tab == TAB_SETTINGS},
@@ -1123,6 +1260,10 @@ protected:
             if (m_tab == TAB_SETTINGS) {
                 this->header("Settings");
                 this->settings(menu);
+            }
+            else if (m_tab == TAB_NEXT) {
+                this->header("Next level");
+                this->next(menu);
             }
             else if (m_tab == TAB_CAREER) {
                 this->header("Career");
@@ -1256,6 +1397,7 @@ protected:
     CCNode* makeRow(Entry const& e, float width, float height) {
         auto row = CCNode::create();
         row->setContentSize({width, height});
+        bool const catalog = m_tab == TAB_ALL || m_tab == TAB_NEXT;
 
         auto alpha = static_cast<GLubyte>(80 + g_look.opacity * 17 / 10);
         row->addChild(CCLayerColor::create({32, 32, 42, alpha}, width, height));
@@ -1272,7 +1414,7 @@ protected:
             row->addChild(line);
         }
 
-        bool done = m_tab != TAB_ALL && e.status == 2;
+        bool done = !catalog && e.status == 2;
         auto icon = CCSprite::createWithSpriteFrameName(done ? "GJ_completesIcon_001.png" : "GJ_starsIcon_001.png");
         if (icon) {
             icon->setScale(.7f);
@@ -1290,9 +1432,11 @@ protected:
             }
         }
 
+        if (m_tab == TAB_NEXT) info = infoText(m_levelInfo[std::to_string(e.id)]);
+
         float x = 34.f;
         float const top = info.empty() ? height / 2 : height * .66f;
-        float const right = m_tab == TAB_ALL ? 192.f : 230.f;
+        float const right = catalog ? 192.f : 230.f;
         if (e.pos) {
             auto rank = this->label(row, fmt::format("#{}", e.pos), x, top, .42f, 55.f);
             rank->setColor(color);
@@ -1307,12 +1451,12 @@ protected:
         int id = e.id;
         std::string name = e.name;
 
-        float const playX = m_tab == TAB_ALL ? width - 165.f : width - 200.f;
-        float const ytX = m_tab == TAB_ALL ? width - 112.f : width - 158.f;
+        float const playX = catalog ? width - 165.f : width - 200.f;
+        float const ytX = catalog ? width - 112.f : width - 158.f;
         button(menu, "PLAY", playX, height / 2, .42f, "GJ_button_01.png", [this, id] { this->play(id); });
         button(menu, "YT", ytX, height / 2, .42f, "GJ_button_06.png", [name] { openYouTube(name); });
 
-        if (m_tab == TAB_ALL) {
+        if (catalog) {
             bool have = findEntry(id);
             Entry copy = e;
             button(menu, have ? "ADDED" : "ADD", width - 45.f, height / 2, .42f,
@@ -1381,15 +1525,31 @@ protected:
                     return;
                 }
                 std::vector<Entry> rows;
+                auto extra = matjson::Value::object();
                 for (auto const& v : data) {
                     Entry e;
                     e.id = static_cast<int>(v["level_id"].asInt().unwrapOr(0));
                     e.pos = static_cast<int>(v["position"].asInt().unwrapOr(0));
                     e.name = v["name"].asString().unwrapOr("");
-                    if (e.id && e.pos && !e.name.empty()) rows.push_back(e);
+                    if (!e.id || !e.pos || e.name.empty()) continue;
+                    rows.push_back(e);
+
+                    // for the Next screen: main list, one player levels only
+                    if (v["status"].asString().unwrapOr("") == "Legacy") continue;
+                    if (v["two_player"].asBool().unwrapOr(false)) continue;
+                    auto info = matjson::Value::object();
+                    info["enjoy"] = static_cast<int>(v["edel_enjoyment"].asDouble().unwrapOr(-1.0));
+                    info["tier"] = static_cast<int>(v["gddl_tier"].asDouble().unwrapOr(0.0) + .5);
+                    auto tags = matjson::Value::array();
+                    for (auto const& tag : v["tags"]) {
+                        if (tag.isString()) tags.push(tag);
+                    }
+                    info["tags"] = tags;
+                    extra[std::to_string(e.id)] = info;
                 }
                 if (rows.empty()) return;
                 g_catalog = std::move(rows);
+                Mod::get()->setSavedValue("level-info", extra);
                 saveCatalog();
                 std::unordered_map<int, int> positions;
                 for (auto const& e : g_catalog) positions.try_emplace(e.id, e.pos);
