@@ -507,6 +507,8 @@ protected:
         scroll->m_contentLayer->setContentSize({width, total});
         auto menu = CCMenu::create();
         menu->setPosition({0.f, 0.f});
+        // the scroll layer hides children that look off screen, so the menu must be as tall as the list
+        menu->setContentSize({width, total});
         scroll->m_contentLayer->addChild(menu);
 
         for (int i = 0; i < static_cast<int>(options.size()); i++) {
