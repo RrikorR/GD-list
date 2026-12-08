@@ -250,12 +250,12 @@ static void openYouTube(std::string const& name) {
 // ---------- look ----------
 struct Theme { char const* name; ccColor3B color; };
 static Theme const THEMES[] = {
-    {"BLACK", {0, 0, 0}}, {"BLUE", {20, 45, 100}}, {"PURPLE", {60, 20, 90}},
+    {"DARK", {16, 16, 20}}, {"BLUE", {20, 45, 100}}, {"PURPLE", {60, 20, 90}},
     {"GREEN", {10, 70, 50}}, {"RED", {90, 15, 30}}, {"ORANGE", {115, 60, 0}},
 };
 static constexpr int THEME_COUNT = 6;
 
-struct Look { int opacity = 65; int theme = 0; bool anim = true; bool pics = true; };
+struct Look { int opacity = 95; int theme = 0; bool anim = true; bool pics = true; };
 static Look g_look;
 
 static int savedInt(char const* key, int fallback, int low, int high) {
@@ -264,7 +264,7 @@ static int savedInt(char const* key, int fallback, int low, int high) {
 }
 
 static void loadLook() {
-    g_look.opacity = savedInt("ui-opacity", 65, 20, 100);
+    g_look.opacity = savedInt("ui-opacity", 95, 20, 100);
     g_look.theme = savedInt("ui-theme", 0, 0, THEME_COUNT - 1);
     g_look.anim = Mod::get()->getSavedValue<bool>("ui-anim", true);
     g_look.pics = Mod::get()->getSavedValue<bool>("ui-pics", true);
@@ -366,10 +366,30 @@ static void celebrate() {
     }
 }
 
+// flat rounded rectangle; does not depend on the texture pack colours
+static CCNode* flatBox(float width, float height, ccColor3B color) {
+    auto node = CCNode::create();
+    node->setContentSize({width, height});
+    auto bg = NineSlice::create("square02b_001.png");
+    bg->setScale(.3f);
+    bg->setContentSize({width / .3f, height / .3f});
+    bg->setColor(color);
+    bg->setPosition({width / 2, height / 2});
+    node->addChild(bg);
+    return node;
+}
+
+static constexpr ccColor3B ACCENT = {124, 108, 240};
+static constexpr ccColor3B ACCENT_DIM = {84, 72, 158};
+static constexpr ccColor3B CARD = {46, 46, 58};
+static constexpr ccColor3B DANGER = {168, 52, 76};
+static constexpr float SIDE = 94.f;
+
 // ---------- popup ----------
 class JournalPopup : public geode::Popup {
 protected:
     CCNode* m_content = nullptr;
+    CCNode* m_side = nullptr;
     CCLabelBMFont* m_info = nullptr;
     TextInput* m_search = nullptr;
     int m_tab = 0;
@@ -390,10 +410,22 @@ protected:
         CCMenu* menu, char const* text, float x, float y, float scale,
         char const* bg, geode::Function<void()> action
     ) {
-        auto spr = ButtonSprite::create(text, "bigFont.fnt", bg, .8f);
-        spr->setScale(scale);
+        std::string_view kind = bg;
+        ccColor3B color = CARD;
+        if (kind == "GJ_button_01.png") color = ACCENT;
+        else if (kind == "GJ_button_02.png") color = ACCENT_DIM;
+        else if (kind == "GJ_button_06.png") color = DANGER;
+
+        auto caption = CCLabelBMFont::create(text, "bigFont.fnt");
+        caption->setScale(scale * .72f);
+        float height = 32.f * scale;
+        float width = std::max(height, caption->getContentSize().width * scale * .72f + 22.f * scale);
+        auto box = flatBox(width, height, color);
+        caption->setPosition({width / 2, height / 2 + .5f});
+        box->addChild(caption, 1);
+
         auto item = CCMenuItemExt::createSpriteExtra(
-            spr, [action = std::move(action)](CCMenuItemSpriteExtra*) mutable { action(); }
+            box, [action = std::move(action)](CCMenuItemSpriteExtra*) mutable { action(); }
         );
         item->setPosition({x, y});
         menu->addChild(item);
@@ -429,7 +461,11 @@ protected:
         m_closeBtn->updateAnchoredPosition(Anchor::TopLeft, {22.f, -22.f});
         load();
         loadLook();
-        this->setTitle("Demon Journal");
+        W -= SIDE;
+
+        m_side = CCNode::create();
+        m_side->setContentSize({SIDE, H});
+        m_mainLayer->addChild(m_side);
 
         m_content = CCNode::create();
         m_content->setContentSize({W, H});
@@ -437,7 +473,7 @@ protected:
 
         // rebuilt separately so the keyboard focus survives typing
         m_search = TextInput::create(130.f, "Search");
-        m_search->setPosition({W - 85.f, H - 58.f});
+        m_search->setPosition({SIDE + W - 85.f, H - 24.f});
         m_search->setScale(.8f);
         m_search->setCallback([this](std::string const& text) {
             m_query = string::toLower(text);
@@ -610,7 +646,7 @@ protected:
             return;
         }
         int id = entry->id;
-        centered("Copies of " + entry->name, H - 55.f, .6f, "goldFont.fnt");
+        centered("Copies of " + entry->name, H - 55.f, .6f, "bigFont.fnt");
 
         float y = H - 85.f;
         for (size_t i = 0; i < entry->copies.size(); i++) {
@@ -694,14 +730,14 @@ protected:
             attempts += totalAttempts(e);
             if (e.status == 2 && e.pos && (!hardest || e.pos < hardest->pos)) hardest = &e;
         }
-        centered(g_lists[g_current].name, H - 65.f, .7f, "goldFont.fnt");
+        centered(g_lists[g_current].name, H - 65.f, .7f, "bigFont.fnt");
         centered(fmt::format("Levels: {}", g_lists[g_current].levels.size()), H - 105.f, .55f);
         centered(fmt::format("Done: {}", counts[2]), H - 135.f, .55f);
         centered(fmt::format("Playing: {}   Want: {}", counts[1], counts[0]), H - 165.f, .55f);
         centered(fmt::format("Attempts: {}", attempts), H - 195.f, .55f);
         centered(hardest
             ? fmt::format("Hardest done: #{} {}", hardest->pos, hardest->name)
-            : std::string("Hardest done: -"), H - 235.f, .55f, "goldFont.fnt");
+            : std::string("Hardest done: -"), H - 235.f, .55f, "bigFont.fnt");
     }
 
     void rename(CCMenu* menu) {
@@ -735,7 +771,7 @@ protected:
         auto progress = progressOf(id);
 
         addPicture(m_content, id, 40.f, H - 80.f, W - 80.f, 38.f);
-        centered(entry->pos ? fmt::format("#{} {}", entry->pos, name) : name, H - 62.f, .8f, "goldFont.fnt");
+        centered(entry->pos ? fmt::format("#{} {}", entry->pos, name) : name, H - 62.f, .8f, "bigFont.fnt");
         centered(fmt::format("ID {}   {}", id, STATUS[entry->status]), H - 90.f, .45f);
         int attempts = totalAttempts(*entry);
         centered(progress.known || attempts
@@ -743,7 +779,7 @@ protected:
             : std::string("No progress yet"), H - 118.f, .5f);
         if (!entry->date.empty()) centered("Completed: " + entry->date, H - 143.f, .45f);
 
-        centered("Note", H - 170.f, .45f, "goldFont.fnt");
+        centered("Note", H - 170.f, .45f, "bigFont.fnt");
         auto input = TextInput::create(W - 120.f, "Hard part at 57%...");
         input->setCommonFilter(CommonFilter::Any);
         input->setMaxCharCount(80);
@@ -766,7 +802,7 @@ protected:
                 this->later();
             };
             button(menu, "<", W / 2 - 120.f, 82.f, .45f, "GJ_button_04.png", [step] { step(-1); });
-            auto target = CCLabelBMFont::create(g_lists[m_moveTo].name.c_str(), "goldFont.fnt");
+            auto target = CCLabelBMFont::create(g_lists[m_moveTo].name.c_str(), "bigFont.fnt");
             target->limitLabelWidth(110.f, .5f, .1f);
             target->setPosition({W / 2 - 45.f, 82.f});
             m_content->addChild(target);
@@ -799,14 +835,60 @@ protected:
         });
     }
 
+    void header(std::string const& value) {
+        this->label(m_content, value, 18.f, H - 24.f, .65f, W - 190.f);
+    }
+
+    // menu on the left
+    void sidebar() {
+        m_side->removeAllChildren();
+        auto theme = THEMES[g_look.theme].color;
+        auto lighter = [](GLubyte c) { return static_cast<GLubyte>(std::min(255, c + 9)); };
+        m_side->addChild(CCLayerColor::create(
+            {lighter(theme.r), lighter(theme.g), lighter(theme.b),
+             static_cast<GLubyte>(g_look.opacity * 255 / 100)},
+            SIDE, H
+        ));
+        auto menu = menuOn(m_side);
+
+        bool inList = m_tab < TAB_ALL || m_tab == TAB_RENAME
+            || ((m_tab == TAB_LEVEL || m_tab == TAB_COPIES) && m_listTab != TAB_ALL);
+        bool inCatalog = m_tab == TAB_ALL
+            || ((m_tab == TAB_LEVEL || m_tab == TAB_COPIES) && m_listTab == TAB_ALL);
+
+        struct Item { char const* text; int tab; bool active; };
+        Item const items[] = {
+            {"Lists", 0, inList},
+            {"Catalog", TAB_ALL, inCatalog},
+            {"Stats", TAB_STATS, m_tab == TAB_STATS},
+            {"Settings", TAB_SETTINGS, m_tab == TAB_SETTINGS},
+        };
+        float y = H - 66.f;
+        for (auto const& item : items) {
+            auto box = flatBox(SIDE - 14.f, 27.f, item.active ? ACCENT : CARD);
+            auto caption = CCLabelBMFont::create(item.text, "bigFont.fnt");
+            caption->limitLabelWidth(SIDE - 26.f, .42f, .1f);
+            caption->setPosition({(SIDE - 14.f) / 2, 14.f});
+            box->addChild(caption, 1);
+            int tab = item.tab;
+            auto entry = CCMenuItemExt::createSpriteExtra(box, [this, tab](CCMenuItemSpriteExtra*) {
+                this->open(tab);
+            });
+            entry->setPosition({SIDE / 2, y});
+            menu->addChild(entry);
+            y -= 34.f;
+        }
+    }
+
     void refresh(bool animate) {
         m_content->removeAllChildren();
         m_content->stopAllActions();
-        m_content->setPosition({0.f, 0.f});
+        m_content->setPosition({SIDE, 0.f});
         if (animate && g_look.anim) {
-            m_content->setPosition({40.f, 0.f});
-            m_content->runAction(CCEaseExponentialOut::create(CCMoveTo::create(.35f, {0.f, 0.f})));
+            m_content->setPosition({SIDE + 30.f, 0.f});
+            m_content->runAction(CCEaseExponentialOut::create(CCMoveTo::create(.35f, {SIDE, 0.f})));
         }
+        this->sidebar();
         auto menu = menuOn(m_content);
 
         bool sub = m_tab >= TAB_SETTINGS;
@@ -814,26 +896,34 @@ protected:
         m_search->setVisible(!sub);
         m_search->setEnabled(!sub);
         if (sub) {
-            button(menu, "BACK", W - 55.f, H - 22.f, .45f, "GJ_button_04.png",
-                [this] { this->open(m_tab == TAB_COPIES ? TAB_LEVEL : m_listTab); });
-            if (m_tab == TAB_SETTINGS) this->settings(menu);
-            else if (m_tab == TAB_STATS) this->stats();
+            if (m_tab == TAB_RENAME || m_tab == TAB_LEVEL || m_tab == TAB_COPIES) {
+                button(menu, "BACK", W - 50.f, H - 24.f, .5f, "GJ_button_04.png",
+                    [this] { this->open(m_tab == TAB_COPIES ? TAB_LEVEL : m_listTab); });
+            }
+            if (m_tab == TAB_SETTINGS) {
+                this->header("Settings");
+                this->settings(menu);
+            }
+            else if (m_tab == TAB_STATS) {
+                this->header("Stats");
+                this->stats();
+            }
             else if (m_tab == TAB_RENAME) this->rename(menu);
             else if (m_tab == TAB_COPIES) this->copies(menu);
             else this->details(menu);
             return;
         }
-        button(menu, "SETTINGS", W - 55.f, H - 22.f, .45f, "GJ_button_04.png",
-            [this] { this->open(TAB_SETTINGS); });
-        button(menu, "STATS", W - 140.f, H - 22.f, .45f, "GJ_button_04.png",
-            [this] { this->open(TAB_STATS); });
 
-        // tabs
-        char const* tabs[] = {"WANT", "PLAYING", "DONE", "FULL LIST"};
-        for (int i = 0; i < 4; i++) {
-            button(menu, tabs[i], 55.f + i * 75.f, H - 58.f, .5f,
-                i == m_tab ? "GJ_button_02.png" : "GJ_button_04.png",
-                [this, i] { m_tab = i; m_page = 0; this->later(true); });
+        if (m_tab == TAB_ALL) {
+            this->header("All extremes");
+        } else {
+            this->header(g_lists[g_current].name);
+            char const* tabs[] = {"WANT", "PLAYING", "DONE"};
+            for (int i = 0; i < 3; i++) {
+                button(menu, tabs[i], 55.f + i * 78.f, H - 56.f, .52f,
+                    i == m_tab ? "GJ_button_01.png" : "GJ_button_04.png",
+                    [this, i] { m_tab = i; m_page = 0; this->later(true); });
+            }
         }
 
         auto rows = this->visible();
@@ -842,7 +932,7 @@ protected:
 
         // list area
         float const listW = W - 40.f;
-        float const listH = H - 140.f;
+        float const listH = H - (m_tab == TAB_ALL ? 108.f : 134.f);
         float const rowH = 42.f;
         int first = m_page * PER_PAGE;
         int count = std::min(PER_PAGE, static_cast<int>(rows.size()) - first);
@@ -880,7 +970,7 @@ protected:
         // bottom bar
         if (m_tab == TAB_ALL) {
             button(menu, "<", 35.f, 40.f, .6f, "GJ_button_01.png", [this] { m_page--; this->later(true); });
-            auto page = CCLabelBMFont::create(fmt::format("{} / {}", m_page + 1, pages).c_str(), "goldFont.fnt");
+            auto page = CCLabelBMFont::create(fmt::format("{} / {}", m_page + 1, pages).c_str(), "bigFont.fnt");
             page->setScale(.55f);
             page->setPosition({95.f, 40.f});
             m_content->addChild(page);
@@ -899,7 +989,7 @@ protected:
 
         // list switcher
         button(menu, "<", W / 2 - 70.f, 18.f, .45f, "GJ_button_04.png", [this] { this->switchList(-1); });
-        auto name = CCLabelBMFont::create(g_lists[g_current].name.c_str(), "goldFont.fnt");
+        auto name = CCLabelBMFont::create(g_lists[g_current].name.c_str(), "bigFont.fnt");
         name->limitLabelWidth(110.f, .55f, .1f);
         name->setPosition({W / 2, 18.f});
         m_content->addChild(name);
@@ -943,17 +1033,8 @@ protected:
         auto row = CCNode::create();
         row->setContentSize({width, height});
 
-        // colour depends on the level, with a slow pulse
-        auto seed = static_cast<uint64_t>(e.id);
-        auto r = static_cast<GLubyte>(60 + seed * 37 % 140);
-        auto g = static_cast<GLubyte>(40 + seed * 91 % 120);
-        auto b = static_cast<GLubyte>(80 + seed * 53 % 150);
-        auto alpha = static_cast<GLubyte>(60 + g_look.opacity * 11 / 10);
-        auto bg = CCLayerColor::create({r, g, b, alpha}, width, height);
-        if (g_look.anim) bg->runAction(CCRepeatForever::create(CCSequence::create(
-            CCTintTo::create(1.6f, b, r, g), CCTintTo::create(1.6f, r, g, b), nullptr
-        )));
-        row->addChild(bg);
+        auto alpha = static_cast<GLubyte>(80 + g_look.opacity * 17 / 10);
+        row->addChild(CCLayerColor::create({32, 32, 42, alpha}, width, height));
 
         addPicture(row, e.id, 0.f, 0.f, width, height);
 
@@ -976,23 +1057,27 @@ protected:
             row->addChild(icon);
         }
 
-        float x = 34.f;
-        if (e.pos) {
-            auto rank = this->label(row, fmt::format("#{}", e.pos), x, height / 2, .45f, 60.f);
-            rank->setColor(color);
-            x += rank->getScaledContentSize().width + 7.f;
-        }
-        this->label(row, e.name, x, height / 2, .45f, width - 310.f - x);
-
         // date of completion, or the best percent and attempts from the game
         std::string info = e.date;
         if (info.empty()) {
             int attempts = totalAttempts(e);
             if (attempts > 0) {
-                info = fmt::format("{}% {}att", progressOf(e.id).percent, attempts);
+                info = fmt::format("{}%  {} att", progressOf(e.id).percent, attempts);
             }
         }
-        if (!info.empty()) this->label(row, info, width - 305.f, height / 2, .35f, 76.f);
+
+        float x = 34.f;
+        float const top = info.empty() ? height / 2 : height * .66f;
+        float const right = m_tab == TAB_ALL ? 192.f : 230.f;
+        if (e.pos) {
+            auto rank = this->label(row, fmt::format("#{}", e.pos), x, top, .42f, 55.f);
+            rank->setColor(color);
+            x += rank->getScaledContentSize().width + 7.f;
+        }
+        this->label(row, e.name, x, top, .42f, width - right - x);
+        if (!info.empty()) {
+            this->label(row, info, 34.f, height * .24f, .28f, width - right - 34.f)->setColor({170, 170, 190});
+        }
 
         auto menu = menuOn(row);
         int id = e.id;
