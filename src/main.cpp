@@ -42,6 +42,7 @@ static constexpr int TAB_STATS = 5;
 static constexpr int TAB_RENAME = 6;
 static constexpr int TAB_LEVEL = 7;
 static constexpr int TAB_COPIES = 8;
+static constexpr int TAB_CAREER = 9;
 static constexpr int PER_PAGE = 50;
 static constexpr size_t MAX_COPIES = 5;
 
@@ -385,6 +386,64 @@ static constexpr ccColor3B CARD = {46, 46, 58};
 static constexpr ccColor3B DANGER = {168, 52, 76};
 static constexpr float SIDE = 94.f;
 
+// ---------- career ----------
+// one finished level: from the AREDL profile or from your own lists
+struct Completion {
+    int id = 0; int pos = 0; int day = 0; bool official = false;
+    std::string name; std::string video;
+};
+
+// "2026-12-08..." or "08.12.2026" -> 20261208, 0 if unknown
+static int dayKey(std::string const& date) {
+    auto part = [&date](size_t from, size_t length) {
+        return numFromString<int>(date.substr(from, length)).unwrapOr(0);
+    };
+    if (date.size() >= 10 && date[4] == '-') return part(0, 4) * 10000 + part(5, 2) * 100 + part(8, 2);
+    if (date.size() == 10 && date[2] == '.') return part(6, 4) * 10000 + part(3, 2) * 100 + part(0, 2);
+    return 0;
+}
+
+static std::string dayText(int day) {
+    if (!day) return "";
+    return fmt::format("{:02}.{:02}.{}", day % 100, day / 100 % 100, day / 10000);
+}
+
+static matjson::Value careerData() {
+    return Mod::get()->getSavedValue<matjson::Value>("career", matjson::Value::object());
+}
+
+static std::string aredlUser() {
+    return Mod::get()->getSavedValue<std::string>("aredl-user", "rikor");
+}
+
+// official records first, then DONE levels from the lists that AREDL does not have
+static std::vector<Completion> completions() {
+    std::vector<Completion> out;
+    auto data = careerData();
+    for (auto const& v : data["records"]) {
+        Completion c;
+        c.id = static_cast<int>(v["id"].asInt().unwrapOr(0));
+        c.pos = static_cast<int>(v["pos"].asInt().unwrapOr(0));
+        c.day = static_cast<int>(v["day"].asInt().unwrapOr(0));
+        c.name = v["name"].asString().unwrapOr("?");
+        c.video = v["video"].asString().unwrapOr("");
+        c.official = true;
+        out.push_back(c);
+    }
+    for (auto const& list : g_lists) {
+        for (auto const& e : list.levels) {
+            if (e.status != 2) continue;
+            bool known = std::any_of(out.begin(), out.end(), [&e](Completion const& c) { return c.id == e.id; });
+            if (!known) out.push_back({e.id, e.pos, dayKey(e.date), false, e.name, ""});
+        }
+    }
+    std::stable_sort(out.begin(), out.end(), [](Completion const& a, Completion const& b) {
+        if (!a.pos || !b.pos) return a.pos > b.pos;
+        return a.pos < b.pos;
+    });
+    return out;
+}
+
 // ---------- popup ----------
 class JournalPopup : public geode::Popup {
 protected:
@@ -399,6 +458,9 @@ protected:
     int m_selected = 0;
     std::string m_newName;
     std::string m_copyId;
+    std::string m_userName;
+    bool m_profileAsked = false;
+    async::TaskHolder<web::WebResponse> m_profileRequest;
     int m_moveTo = 0;
     async::TaskHolder<web::WebResponse> m_request;
 
@@ -721,6 +783,163 @@ protected:
         this->open(m_listTab);
     }
 
+    void loadProfile() {
+        auto user = m_userName.empty() ? aredlUser() : m_userName;
+        Mod::get()->setSavedValue<std::string>("aredl-user", user);
+        m_profileAsked = true;
+        auto request = web::WebRequest();
+        request.timeout(std::chrono::seconds(30));
+        m_profileRequest.spawn(
+            request.get("https://api.aredl.net/v2/api/aredl/profile/" + user),
+            [this, user](web::WebResponse response) {
+                matjson::Value data;
+                if (response.ok()) data = response.json().unwrapOr(matjson::Value());
+                if (!data.isObject() || !data["records"].isArray()) {
+                    Notification::create("Could not load the profile", NotificationIcon::Error)->show();
+                    return;
+                }
+                auto saved = matjson::Value::object();
+                saved["user"] = user;
+                // AREDL sends points multiplied by ten
+                saved["points"] = static_cast<int>(data["rank"]["total_points"].asInt().unwrapOr(0));
+                saved["rank"] = static_cast<int>(data["rank"]["rank"].asInt().unwrapOr(0));
+                auto records = matjson::Value::array();
+                for (auto const& v : data["records"]) {
+                    auto item = matjson::Value::object();
+                    item["id"] = static_cast<int>(v["level"]["level_id"].asInt().unwrapOr(0));
+                    item["pos"] = static_cast<int>(v["level"]["position"].asInt().unwrapOr(0));
+                    item["name"] = v["level"]["name"].asString().unwrapOr("?");
+                    item["day"] = dayKey(v["achieved_at"].asString().unwrapOr(""));
+                    bool hidden = v["hide_video"].asBool().unwrapOr(false);
+                    item["video"] = hidden ? std::string() : v["video_url"].asString().unwrapOr("");
+                    records.push(item);
+                }
+                saved["records"] = records;
+                Mod::get()->setSavedValue("career", saved);
+                if (m_tab == TAB_CAREER) this->refresh(false);
+                Notification::create("Profile updated", NotificationIcon::Success)->show();
+            }
+        );
+    }
+
+    // line of the hardest completion over time
+    void chart(std::vector<Completion> done, float x, float y, float width, float height) {
+        auto box = flatBox(width, height, CARD);
+        box->setPosition({x, y});
+        m_content->addChild(box);
+        this->label(box, "Hardest over time", 8.f, height - 10.f, .3f, width)->setColor({170, 170, 190});
+
+        std::erase_if(done, [](Completion const& c) { return !c.day || !c.pos; });
+        std::stable_sort(done.begin(), done.end(), [](Completion const& a, Completion const& b) {
+            return a.day < b.day;
+        });
+        std::vector<int> best;
+        for (auto const& c : done) best.push_back(best.empty() ? c.pos : std::min(best.back(), c.pos));
+        if (best.size() < 2) {
+            auto hint = CCLabelBMFont::create("Needs two completions with a date", "bigFont.fnt");
+            hint->setScale(.32f);
+            hint->setPosition({width / 2, height / 2 - 5.f});
+            box->addChild(hint, 1);
+            return;
+        }
+        int hard = best.back();
+        int easy = std::max(best.front(), hard + 1);
+        auto draw = CCDrawNode::create();
+        CCPoint previous;
+        for (size_t i = 0; i < best.size(); i++) {
+            CCPoint point = {
+                12.f + (width - 24.f) * i / (best.size() - 1),
+                8.f + (height - 28.f) * static_cast<float>(easy - best[i]) / (easy - hard)
+            };
+            if (i) draw->drawSegment(previous, point, 1.2f, {.49f, .42f, .94f, 1.f});
+            draw->drawDot(point, 2.5f, {1.f, 1.f, 1.f, 1.f});
+            previous = point;
+        }
+        box->addChild(draw, 1);
+    }
+
+    void career(CCMenu* menu) {
+        m_userName = aredlUser();
+        auto input = TextInput::create(150.f, "AREDL name");
+        input->setCommonFilter(CommonFilter::ID);
+        input->setMaxCharCount(32);
+        input->setString(m_userName);
+        input->setCallback([this](std::string const& text) { m_userName = text; });
+        input->setScale(.8f);
+        input->setPosition({W - 160.f, H - 24.f});
+        m_content->addChild(input);
+        button(menu, "LOAD", W - 50.f, H - 24.f, .55f, "GJ_button_01.png", [this] { this->loadProfile(); });
+
+        auto data = careerData();
+        auto done = completions();
+        auto number = [&data](char const* key) {
+            return static_cast<int>(data[key].asInt().unwrapOr(0));
+        };
+        bool loaded = data.contains("records");
+
+        Completion const* hardest = nullptr;
+        for (auto const& c : done) {
+            if (c.pos && (!hardest || c.pos < hardest->pos)) hardest = &c;
+        }
+        std::pair<char const*, std::string> const cards[] = {
+            {"AREDL points", loaded ? fmt::format("{:.1f}", number("points") / 10.0) : std::string("-")},
+            {"AREDL rank", loaded && number("rank") ? fmt::format("#{}", number("rank")) : std::string("-")},
+            {"Beaten", fmt::format("{}", done.size())},
+            {"Hardest", hardest ? fmt::format("#{}", hardest->pos) : std::string("-")},
+        };
+        float const cardW = (W - 36.f - 18.f) / 4;
+        float x = 18.f;
+        for (auto const& card : cards) {
+            auto box = flatBox(cardW, 40.f, CARD);
+            box->setPosition({x, H - 88.f});
+            this->label(box, card.first, 7.f, 31.f, .28f, cardW - 10.f)->setColor({170, 170, 190});
+            this->label(box, card.second, 7.f, 14.f, .55f, cardW - 12.f);
+            m_content->addChild(box, 1);
+            x += cardW + 6.f;
+        }
+
+        this->chart(done, 18.f, H - 164.f, W - 36.f, 68.f);
+
+        float const listW = W - 36.f;
+        float const listH = H - 180.f;
+        float const rowH = 28.f;
+        int count = static_cast<int>(done.size());
+        auto scroll = ScrollLayer::create({listW, listH});
+        scroll->setPosition({18.f, 10.f});
+        float total = std::max(listH, count * rowH);
+        scroll->m_contentLayer->setContentSize({listW, total});
+        for (int i = 0; i < count; i++) {
+            auto const& c = done[i];
+            auto row = CCNode::create();
+            row->setContentSize({listW, rowH - 3.f});
+            row->setPosition({0.f, total - (i + 1) * rowH});
+            row->addChild(CCLayerColor::create({32, 32, 42, 235}, listW, rowH - 3.f));
+            auto color = rankColor(c.pos);
+            row->addChild(CCLayerColor::create({color.r, color.g, color.b, 255}, 4.f, rowH - 3.f));
+            auto title = c.pos ? fmt::format("#{} {}", c.pos, c.name) : c.name;
+            this->label(row, title, 12.f, 12.5f, .4f, listW - 230.f);
+            auto when = dayText(c.day);
+            this->label(row, when, listW - 205.f, 12.5f, .32f, 75.f)->setColor({170, 170, 190});
+            this->label(row, c.official ? "AREDL" : "local", listW - 120.f, 12.5f, .32f, 50.f)
+                ->setColor(c.official ? ccColor3B{150, 135, 255} : ccColor3B{130, 130, 150});
+            auto rowMenu = menuOn(row);
+            std::string video = c.video;
+            std::string name = c.name;
+            button(rowMenu, video.empty() ? "YT" : "VIDEO", listW - 36.f, 12.5f, .4f, "GJ_button_06.png",
+                [video, name] {
+                    if (video.empty()) openYouTube(name);
+                    else web::openLinkInBrowser(video);
+                });
+            scroll->m_contentLayer->addChild(row);
+        }
+        scroll->scrollToTop();
+        m_content->addChild(scroll);
+        if (!count) centered("No completions yet", 10.f + listH / 2, .45f);
+
+        // first visit in this window: fetch the profile
+        if (!loaded && !m_profileAsked) this->loadProfile();
+    }
+
     void stats() {
         int counts[3] = {0, 0, 0};
         int attempts = 0;
@@ -860,6 +1079,7 @@ protected:
         Item const items[] = {
             {"Lists", 0, inList},
             {"Catalog", TAB_ALL, inCatalog},
+            {"Career", TAB_CAREER, m_tab == TAB_CAREER},
             {"Stats", TAB_STATS, m_tab == TAB_STATS},
             {"Settings", TAB_SETTINGS, m_tab == TAB_SETTINGS},
         };
@@ -903,6 +1123,10 @@ protected:
             if (m_tab == TAB_SETTINGS) {
                 this->header("Settings");
                 this->settings(menu);
+            }
+            else if (m_tab == TAB_CAREER) {
+                this->header("Career");
+                this->career(menu);
             }
             else if (m_tab == TAB_STATS) {
                 this->header("Stats");
